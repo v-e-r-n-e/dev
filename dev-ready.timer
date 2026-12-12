@@ -1,0 +1,10 @@
+[Unit]
+Description=Maintain dev terminals
+
+[Timer]
+OnStartupSec=3s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

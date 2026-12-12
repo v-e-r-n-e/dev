@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mode=${1:-client}
+bin="$HOME/.local/bin"
+lib="$HOME/.local/libexec"
+cfg="$HOME/.config/dev"
+unit="$HOME/.config/systemd/user"
+umask 077
+case "$mode" in
+    client|host) ;;
+    *) echo 'Usage: ./install client | ./install host' >&2; exit 2 ;;
+esac
+if [ "$mode" = host ]; then
+    test "$(uname -s)" = Linux
+    command -v tmux >/dev/null
+    command -v systemctl >/dev/null
+fi
+cargo build --release --locked
+mkdir -p "$cfg" "$lib" "$bin"
+if [ "$mode" = client ]; then
+    install -m 600 dev-shortcuts.conf "$lib/dev-shortcuts.conf"
+    install -m 755 target/release/dev "$bin/.dev-$$"
+    mv -f "$bin/.dev-$$" "$bin/dev"
+    echo 'Installed dev. Configure ~/.config/dev/host or DEV_HOST.'
+    exit
+fi
+mkdir -p "$unit"
+if [ ! -f "$cfg/workspace" ]; then
+    mkdir -p "$HOME/wiki"
+    printf '%s\n' '~/wiki' >"$cfg/workspace"
+fi
+if [ ! -f "$cfg/agents.toml" ]; then
+    install -m 600 agents.toml "$cfg/agents.toml"
+fi
+if [ ! -f "$cfg/tmux.conf" ]; then
+    install -m 600 tmux.conf "$cfg/tmux.conf"
+fi
+install -m 755 target/release/dev "$lib/.dev-session-$$"
+mv -f "$lib/.dev-session-$$" "$lib/dev-session"
+install -m 600 dev.service dev-ready.service dev-ready.timer "$unit/"
+systemctl --user daemon-reload
+systemctl --user enable --now dev-ready.timer
+"$lib/dev-session" ensure

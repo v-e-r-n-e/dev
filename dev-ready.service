@@ -1,0 +1,6 @@
+[Unit]
+Description=Update dev titles and replenish warm agents
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/dev-session ensure

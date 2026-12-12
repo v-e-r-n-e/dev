@@ -1,0 +1,54 @@
+# Installed privately as ~/.config/dev/agents.toml on the host.
+# Arguments are literal. Only trusted programs should run automatically.
+[pool]
+memory_mib = 4096
+reserve_mib = 4096
+
+[agents.codex]
+name = "Codex"
+command = ["codex"]
+color = "74D4BE"
+warm = 1
+prompt = ["--"]
+ready = ["›"]
+images = true
+
+[agents.claude]
+name = "Claude Code"
+command = ["claude"]
+color = "EDAA81"
+warm = 1
+prompt = ["--"]
+ready = ["❯", "? for shortcuts"]
+images = true
+
+[agents.agy]
+name = "Antigravity"
+command = ["agy"]
+color = "94BFFF"
+warm = 1
+prompt = ["--prompt-interactive"]
+ready = ["ask anything", "type your message", "for shortcuts", "❯", "›"]
+
+[agents.opencode]
+name = "OpenCode"
+command = ["opencode"]
+color = "CEA7FF"
+warm = 1
+prompt = ["--prompt"]
+ready = ["ask anything", "ctrl+p commands"]
+
+[agents.pi]
+name = "Pi"
+command = ["pi"]
+color = "F2C66E"
+warm = 1
+prompt = ["--"]
+ready = ["for help", "ctrl+", "thinking:", "esc to interrupt", "tokens", "π "]
+images = true
+
+[agents.shell]
+name = "Shell"
+command = ["bash", "-il"]
+color = "9CC2CD"
+warm = 1

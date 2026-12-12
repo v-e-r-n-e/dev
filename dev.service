@@ -1,0 +1,9 @@
+[Unit]
+Description=Persistent dev terminals
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tmux -L dev -f %h/.config/dev/tmux.conf -D
+Environment=SHELL=/bin/bash
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
