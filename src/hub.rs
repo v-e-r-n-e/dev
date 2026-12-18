@@ -127,7 +127,7 @@ fn add(r: &Value) -> Result<Value> {
     private(&config().join("agents.toml"), raw.as_bytes())?;
     Ok(json!({"chosen":id}))
 }
-pub fn tm() -> Command {
+fn socket_command() -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args([
         "-L",
@@ -139,6 +139,13 @@ pub fn tm() -> Command {
             }
         }),
     ]);
+    cmd
+}
+pub fn tm() -> Command {
+    // Noninteractive SSH often has no locale. In that case tmux replaces even
+    // literal tabs in formatted output, destroying Dev's field boundaries.
+    let mut cmd = socket_command();
+    cmd.arg("-u");
     cmd
 }
 fn t(args: &[&str]) -> Result<String> {
@@ -1107,7 +1114,10 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
         ensure!(!tab.spare(), "Protected spare")
     }
     drop(lock);
-    Err(tm().args(["attach-session", "-t", target]).exec().into())
+    Err(socket_command()
+        .args(["attach-session", "-t", target])
+        .exec()
+        .into())
 }
 
 pub(crate) fn picker_lock(create: bool) -> Result<fs::File> {

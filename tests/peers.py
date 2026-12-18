@@ -74,11 +74,12 @@ def verify(home, local):
     tools.mkdir()
     trap = tools / "tmux"
     trap.write_text(f"""#!/bin/sh
-case "$3" in
+test "$1" = -L && test "$3" = -u || exit 81
+case "$4" in
   list-panes|display-message|source-file) ;;
-  *) echo "$3" >> "$HOME/unexpected"; exit 80 ;;
+  *) echo "$4" >> "$HOME/unexpected"; exit 80 ;;
 esac
-if [ "$3" = source-file ] && [ -n "$REPLACE_BEFORE_WRITE" ]; then
+if [ "$4" = source-file ] && [ -n "$REPLACE_BEFORE_WRITE" ]; then
     "{shutil.which("tmux")}" "$1" "$2" respawn-pane -k -t "$REPLACE_BEFORE_WRITE" 'sleep 80'
 fi
 exec "{shutil.which("tmux")}" "$@"
@@ -146,6 +147,7 @@ exec "{shutil.which("tmux")}" "$@"
         body = f"π ' \" \\ #(touch {marker}) #{{pane_pid}} ; run-shell 'touch {marker}' ; $(touch {marker})"
         call(b, "status", body)
         assert call(a, "show", bid)["progress"]["text"] == body
+        assert call(a | {"LC_ALL": "C"}, "show", bid)["progress"]["text"] == body
         call(b, "clear")
         assert call(a, "show", bid)["progress"] is None
         assert not call(a, "inbox")["messages"]
@@ -163,6 +165,10 @@ exec "{shutil.which("tmux")}" "$@"
         assert tm("display-message", "-p", "-t", b["TMUX_PANE"], "#{@dev-unread}") == "1"
         tm("select-pane", "-t", b["TMUX_PANE"])
         snapshot = json.loads(sp.check_output([*server, "picker"], env=env))
+        # A noninteractive SSH call can have neither a UTF-8 locale nor TMUX.
+        # tmux must still preserve the tabs separating the picker fields.
+        ssh_view = json.loads(sp.check_output([*server, "picker"], env=env | {"LC_ALL": "C"}))
+        assert {t["pane"] for t in snapshot["tabs"]} == {t["pane"] for t in ssh_view["tabs"]}
         record, = [t for t in snapshot["tabs"] if t["pane"] == b["TMUX_PANE"]]
         assert record["unread"] == 1 and "run-shell" not in str(snapshot)
         assert record["state"] == "Needs approval"
