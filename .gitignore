@@ -4,3 +4,11 @@
 *.local
 *.pem
 *.key
+__pycache__/
+*.py[cod]
+node_modules/
+.venv/
+.swiftpm/
+.build/
+*.p12
+*.mobileprovision

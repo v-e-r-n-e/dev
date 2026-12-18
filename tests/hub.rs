@@ -132,6 +132,25 @@ fn claim_launch_and_handoff() {
         assert!(!folder.join("local.txt").exists() && !folder.join("unsafe").exists());
     }
     let tab = trees[0];
+    let created = tab["created"].as_u64().unwrap();
+    assert!(created > 0);
+    for (pane, stamp) in [
+        ("%999999", created),
+        (tab["pane"].as_str().unwrap(), created - 1),
+    ] {
+        let stale = binary()
+            .args([
+                "close-picker",
+                tab["target"].as_str().unwrap(),
+                &tab["port"].to_string(),
+                pane,
+                &stamp.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("Session changed"));
+    }
     let source = json!({"target":tab["target"],"port":tab["port"],"pane":tab["pane"]});
     let diff = rpc(json!({"action":"compare","source":source}));
     assert_eq!(
@@ -165,4 +184,49 @@ fn claim_launch_and_handoff() {
             .len(),
         4
     );
+
+    // A user name that matches a slot must not turn a normal session into a spare.
+    let session = second["target"]
+        .as_str()
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    exec(Command::new("tmux").args([
+        "-L",
+        &server.0,
+        "rename-session",
+        "-t",
+        session,
+        "dev-ready-a-9",
+    ]));
+    let view = rpc(json!({"action":"refresh"}));
+    assert!(
+        view["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["target"] == second["target"]),
+        "{view}"
+    );
+    assert_eq!(view["agents"][0]["ready"], 1);
+
+    // Changing the host workspace preserves old spares as ordinary sessions.
+    let next = home.join("other");
+    fs::create_dir(&next).unwrap();
+    fs::write(cfg.join("workspace"), next.to_str().unwrap()).unwrap();
+    let view = rpc(json!({"action":"refresh"}));
+    assert_eq!(view["agents"][0]["ready"], 0, "{view}");
+    assert!(view["tabs"].as_array().unwrap().len() > 4);
+    let fresh = rpc(json!({"action":"open","agent":"a"}));
+    let path = exec(Command::new("tmux").args([
+        "-L",
+        &server.0,
+        "display-message",
+        "-p",
+        "-t",
+        fresh["target"].as_str().unwrap(),
+        "#{pane_start_path}",
+    ]));
+    assert_eq!(Path::new(path.trim()), next);
 }

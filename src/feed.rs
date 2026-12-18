@@ -1,4 +1,4 @@
-//! Read-only fanout of one SSH dashboard. Only the owner can open the socket.
+//! Read-only fanout of one local or SSH dashboard. Only the owner can open the socket.
 //! Agent commands, preview traffic and clipboard data never use this channel.
 use super::*;
 use client::Update;
@@ -22,7 +22,22 @@ fn path() -> Result<PathBuf> {
         "Use a private ~/.cache/dev"
     );
     let mut hash = DefaultHasher::new();
-    client::host()?.hash(&mut hash);
+    native::active().hash(&mut hash);
+    if !native::active() {
+        client::host()?.hash(&mut hash);
+    } else {
+        env::var_os("DEV_SOCKET").hash(&mut hash);
+        native::local_id().hash(&mut hash);
+        if native::service() {
+            home()
+                .join(client::HELPER)
+                .metadata()?
+                .ino()
+                .hash(&mut hash);
+        } else {
+            fs::read(config().join("workspace"))?.hash(&mut hash);
+        }
+    }
     env::current_exe()?.metadata()?.ino().hash(&mut hash);
     Ok(root.join(format!("{:016x}.sock", hash.finish())))
 }
@@ -38,7 +53,7 @@ impl Drop for Cleanup {
         let _ = fs::remove_file(&self.0);
     }
 }
-fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
+fn encode(v: &Update) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(v)?;
     bytes.push(b'\n');
     Ok(bytes)
@@ -60,7 +75,7 @@ pub fn serve() -> Result<()> {
     let _cleanup = Cleanup(addr);
     let (data, rx) = client::direct()?;
     let shared = Arc::new(Mutex::new(Shared {
-        latest: encode(&data)?,
+        latest: encode(&Update::List(Box::new(data)))?,
         ..Shared::default()
     }));
     let peers = shared.clone();
@@ -77,19 +92,13 @@ pub fn serve() -> Result<()> {
     loop {
         let msg = rx.recv_timeout(Duration::from_secs(12))?;
         let mut state = shared.lock().unwrap();
-        let bytes = match msg {
-            Update::List(data) => {
-                let b = encode(&data)?;
-                state.latest = b.clone();
-                b
-            }
-            Update::Meter(m) => {
-                let b = encode(&m)?;
-                state.metrics = b.clone();
-                b
-            }
+        let slot = match msg {
+            Update::List(_) => &mut state.latest,
+            Update::Meter(_) => &mut state.metrics,
             Update::Offline => break,
         };
+        let bytes = encode(&msg)?;
+        slot.clone_from(&bytes);
         state.viewers.retain_mut(|v| v.write_all(&bytes).is_ok());
         if !state.viewers.is_empty() {
             last = Instant::now();
@@ -105,15 +114,25 @@ pub fn connect() -> Result<(Snapshot, std::sync::mpsc::Receiver<Update>)> {
     let stream = match UnixStream::connect(&addr) {
         Ok(s) => s,
         Err(_) => {
-            let mut child = Command::new(env::current_exe()?)
+            let mut cmd = Command::new(env::current_exe()?);
+            if native::active() {
+                cmd.env("DEV_EXPECTED_LOCAL", native::local_id());
+            } else {
+                cmd.env("DEV_EXPECTED_HOST", client::host()?);
+            }
+            let mut child = cmd
+                .arg(native::flag())
                 .arg("--feed")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0)
                 .spawn()?;
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
             let start = Instant::now();
-            let stream = loop {
+            loop {
                 if let Ok(s) = UnixStream::connect(&addr) {
                     break s;
                 }
@@ -122,26 +141,22 @@ pub fn connect() -> Result<(Snapshot, std::sync::mpsc::Receiver<Update>)> {
                     "Feed unavailable"
                 );
                 thread::sleep(Duration::from_millis(5));
-            };
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
-            stream
+            }
         }
     };
+    subscribe(stream)
+}
+fn subscribe(stream: UnixStream) -> Result<(Snapshot, std::sync::mpsc::Receiver<Update>)> {
     stream.set_read_timeout(Some(Duration::from_secs(12)))?;
     let mut lines = io::BufReader::new(stream).lines();
     let first = lines.next().context("Dashboard unavailable")??;
-    let data = serde_json::from_str(&first)?;
+    let Update::List(data) = serde_json::from_str(&first)? else {
+        bail!("Expected initial session list")
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     thread::spawn(move || {
         for line in lines.map_while(Result::ok) {
-            let msg = if line.starts_with('[') {
-                serde_json::from_str(&line).map(Update::Meter)
-            } else {
-                serde_json::from_str(&line).map(Update::List)
-            };
-            match msg {
+            match serde_json::from_str::<Update>(&line) {
                 Ok(u) => {
                     if matches!(
                         tx.try_send(u),
@@ -155,5 +170,48 @@ pub fn connect() -> Result<(Snapshot, std::sync::mpsc::Receiver<Update>)> {
         }
         let _ = tx.send(Update::Offline);
     });
-    Ok((data, rx))
+    Ok((*data, rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_tab_gets_cached_meter_then_live_updates_without_losing_sessions() -> Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        let snapshot = |stamp| {
+            Update::List(Box::new(Snapshot {
+                stamp,
+                ..Default::default()
+            }))
+        };
+        let meter = |stamp| {
+            Update::Meter(Meter {
+                stamp,
+                cpu: Some(17),
+                ..Default::default()
+            })
+        };
+        writer.write_all(&encode(&snapshot(1))?)?;
+        writer.write_all(&encode(&meter(2))?)?;
+        let (initial, rx) = subscribe(reader)?;
+        assert_eq!(initial.stamp, 1);
+        writer.write_all(&encode(&meter(3))?)?;
+        writer.write_all(&encode(&snapshot(4))?)?;
+        drop(writer);
+        for expected in [2, 3] {
+            let Update::Meter(sample) = rx.recv_timeout(Duration::from_secs(1))? else {
+                panic!("host reading replaced the session list")
+            };
+            assert_eq!(sample.stamp, expected);
+            assert_eq!(sample.cpu, Some(17));
+        }
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1))?,Update::List(s) if s.stamp==4));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1))?,
+            Update::Offline
+        ));
+        Ok(())
+    }
 }

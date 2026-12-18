@@ -1,6 +1,17 @@
+mod desk;
+mod layout;
+mod reply;
+use layout::Layout as Surface;
+mod fleet;
+mod hosts;
+mod markdown;
+mod onboarding;
+mod tools;
+mod usage;
 use super::*;
 use client::Update;
 use crossterm::{
+    SynchronizedUpdate,
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode as K, KeyEventKind, KeyModifiers as M, MouseButton, MouseEventKind as Mouse,
@@ -8,6 +19,9 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+pub use desk::run_drawdown;
+pub(crate) use desk::valid_question_id;
+pub use onboarding::{Place, onboarding, setup, tour};
 use ratatui::{
     prelude::*,
     widgets::{Block, Clear, Paragraph, Wrap},
@@ -16,12 +30,38 @@ use std::sync::mpsc::Receiver;
 type Screen = Terminal<CrosstermBackend<io::Stdout>>;
 const BG: Color = Color::Rgb(13, 27, 36);
 const FIELD: Color = Color::Rgb(17, 34, 45);
+const STRIPE: Color = Color::Rgb(18, 38, 49);
 const ACTIVE: Color = Color::Rgb(25, 61, 72);
 const PANEL: Color = Color::Rgb(23, 44, 57);
 const STATS: Color = Color::Rgb(19, 40, 52);
 const TEXT: Color = Color::Rgb(216, 231, 237);
 const FAINT: Color = Color::Rgb(75, 105, 118);
 const RULE: Color = Color::Rgb(42, 69, 83);
+fn activity_time(seconds: u64) -> Option<chrono::DateTime<chrono::Local>> {
+    if seconds == 0 {
+        return None;
+    }
+    chrono::DateTime::from_timestamp(seconds.try_into().ok()?, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local))
+}
+fn activity_label(seconds: u64, today: chrono::NaiveDate, wide: bool) -> String {
+    use chrono::Datelike;
+    let Some(dt) = activity_time(seconds) else {
+        return "—".into();
+    };
+    let fmt = if wide {
+        if dt.year() == today.year() {
+            "%b %e %H:%M"
+        } else {
+            "%Y-%m-%d"
+        }
+    } else if dt.date_naive() == today {
+        "%H:%M"
+    } else {
+        "%b%e"
+    };
+    dt.format(fmt).to_string()
+}
 fn basename(cwd: &str) -> String {
     Path::new(cwd)
         .file_name()
@@ -55,6 +95,18 @@ fn line(f: &mut Frame, x: u16, y: u16, w: u16, s: &str, fg: Color) {
             .set_stringn(x, y, s, width, Style::new().fg(fg));
     }
 }
+fn right(f: &mut Frame, end: u16, y: u16, width: u16, s: &str, color: Color) {
+    let n = Line::from(s).width().min(width as usize) as u16;
+    line(f, end.saturating_sub(n), y, n, s, color);
+}
+// Always reserve the entire scale, including when a reading is unavailable.
+fn gauge(f: &mut Frame, x: u16, y: u16, width: u16, pct: Option<f64>, tone: Color) {
+    line(f, x, y, width, &"┄".repeat(width as usize), RULE);
+    if let Some(v) = pct {
+        let used = (v.clamp(0., 100.) * width as f64 / 100.).round() as u16;
+        line(f, x, y, used, &"━".repeat(used as usize), tone);
+    }
+}
 fn clean_line(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
@@ -64,6 +116,26 @@ fn paint(f: &mut Frame, rect: Rect, bg: Color) {
     f.render_widget(Clear, rect);
     f.render_widget(Block::default().bg(bg), rect)
 }
+fn enter_screen() -> Result<(Screen, Restore)> {
+    terminal::enable_raw_mode()?;
+    let restore = Restore;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    let term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    Ok((term, restore))
+}
+
+// Buffer only the transition frame. Never keep a terminal update open
+// while waiting on the queue, a host or keyboard input.
+fn transition(term: &mut Screen, draw: impl FnOnce(&mut Frame)) -> Result<()> {
+    io::stdout().sync_update(|_| term.draw(draw).map(|_| ()))??;
+    Ok(())
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -82,11 +154,25 @@ impl Drop for Restore {
 enum Row {
     New,
     Session(String),
-    Agent(String),
+    Question(String),
+    Agent(String, bool),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Location,
+    NextHost,
+    Host(bool),
+    Hosts,
+    Collapse,
+    History,
+    Drawdown,
+    Order,
+    Sort(Column),
+    Appearance,
+    Density,
+    Stripes,
     Menu,
+    Workflows,
     Details,
     At(usize),
     Agents,
@@ -96,18 +182,40 @@ enum Action {
     Compare,
     Tabs,
     Refresh,
-    Quick,
+    Home,
     Close,
     Cycle,
 }
 #[derive(Debug)]
-struct Cancel;
+enum Cancel {
+    Back,
+    Home,
+}
 impl std::fmt::Display for Cancel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Cancelled")
     }
 }
 impl std::error::Error for Cancel {}
+// Terminals may send DEL, ESC DEL, ^H or an extended key event.
+fn erase(text: &mut String, key: &event::KeyEvent) -> bool {
+    let mods = key.modifiers;
+    let ctrl = mods.contains(M::CONTROL);
+    let bs = key.code == K::Backspace || (ctrl && key.code == K::Char('h'));
+    if (ctrl && key.code == K::Char('u')) || (bs && mods.intersects(M::SUPER | M::META)) {
+        text.clear();
+    } else if (ctrl && key.code == K::Char('w')) || (bs && mods.intersects(M::ALT | M::CONTROL)) {
+        // Treat path components as words. Keep the separator for the next edit.
+        let end = text.trim_end_matches(|c: char| c.is_whitespace() || c == '/');
+        let prefix = end.trim_end_matches(|c: char| !c.is_whitespace() && c != '/');
+        text.truncate(prefix.len());
+    } else if bs {
+        text.pop();
+    } else {
+        return false;
+    }
+    true
+}
 fn fuzzy(s: &str, q: &str) -> bool {
     let s = s.to_lowercase();
     q.to_lowercase().split_whitespace().all(|word| {
@@ -132,40 +240,103 @@ fn rate(v: Option<u64>) -> String {
     }
     " >99 TB/s".into()
 }
-fn stats(m: [Option<u64>; 4], width: u16) -> String {
-    let Some(ms) = m[0] else {
-        return "Connecting…".into();
-    };
-    let mut s = format!(
-        "● SSH {:>6}",
-        if ms > 9999 {
-            ">9.9s".into()
-        } else {
-            format!("{ms}ms")
-        }
-    );
-    if width >= 23 {
-        s += &format!("   CPU {:>3}%", m[1].unwrap_or(0).min(100));
-    }
-    if width >= 51 {
-        s += &format!("   ↓ {}   ↑ {}", rate(m[2]), rate(m[3]));
-    }
-    s
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Column {
+    #[default]
+    Original,
+    Session,
+    Project,
+    Host,
+    Agent,
+    Activity,
+    Visited,
+    Status,
 }
+impl Column {
+    fn key(self, t: &Tab) -> (u64, String) {
+        match self {
+            Self::Original => (0, String::new()),
+            Self::Session => (0, t.task.to_lowercase()),
+            Self::Host => (0, t.host.to_lowercase()),
+            Self::Project => (0, basename(&t.cwd).to_lowercase()),
+            Self::Agent => (0, t.program.to_lowercase()),
+            Self::Activity => (t.activity, String::new()),
+            Self::Visited => (t.visited, String::new()),
+            Self::Status => (
+                match t.state.as_str() {
+                    "Needs approval" => 0,
+                    "Needs input" => 1,
+                    "Sign in" | "Setup" | "Check setup" => 2,
+                    "Review" => 3,
+                    "Working" => 4,
+                    "Warming" => 5,
+                    "Ready" => 6,
+                    "Idle" => 7,
+                    _ => 8,
+                },
+                t.state.to_lowercase(),
+            ),
+        }
+    }
+}
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Appearance {
+    compact: bool,
+    stripes: bool,
+    order: Column,
+    reverse: bool,
+    collapsed: bool,
+}
+impl Appearance {
+    fn path() -> PathBuf {
+        native::root().join("appearance.toml")
+    }
+    fn read() -> Self {
+        fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|data| toml::from_str(&data).ok())
+            .unwrap_or(Self {
+                order: Column::Visited,
+                reverse: true,
+                ..Self::default()
+            })
+    }
+}
+type PendingFeed = Receiver<Result<(Snapshot, Receiver<Update>)>>;
 pub struct Picker {
+    pub combined: bool,
+    pub after_setup: Option<String>,
+    names: [String; 2],
+    other: Snapshot,
+    pub previous: Option<(bool, String, u16)>,
+    pub initial_question: Option<String>,
+    pub window_rank: std::collections::HashMap<(bool, String, u16), u32>,
+    other_feed: Option<Receiver<Update>>,
+    pending: Option<PendingFeed>,
+    tools: tools::Tools,
+    appearance: Appearance,
+    pub change_location: bool,
+    open_tool: Option<&'static str>,
     data: Snapshot,
     demo: bool,
     side: bool,
-    quick: bool,
-    popup: bool,
     inbox: bool,
     chosen: String,
+    new_local: bool,
+    other_choice: String,
+    other_preference_pending: bool,
     query: String,
     pos: usize,
     start: usize,
-    metrics: [Option<u64>; 4],
+    monitors: [hosts::Monitor; 2],
+    activity: Option<hosts::Activity>,
+    stats_only: bool,
+    local_meter: Option<monitor::Sampler>,
     offline: bool,
     targets: Vec<(Rect, Action)>,
+    hovered: Option<Action>,
     born: Instant,
     motion: bool,
     tabs: bool,
@@ -174,7 +345,7 @@ pub struct Picker {
     reconnect: bool,
 }
 impl Picker {
-    pub fn new(data: Snapshot, demo: bool, side: bool, quick: bool) -> Self {
+    pub fn new(mut data: Snapshot, demo: bool, side: bool) -> Self {
         let pref = if demo {
             String::new()
         } else {
@@ -192,24 +363,53 @@ impl Picker {
         } else {
             String::new()
         };
+        let names = Self::hosts(demo);
+        if !demo {
+            client::apply_visits(&mut data.tabs, native::active());
+        }
+        for t in &mut data.tabs {
+            if demo {
+                t.visited = t.activity.saturating_mul(1_000_000);
+            }
+            t.local = native::active();
+            t.host = names[t.local as usize].clone();
+        }
         Self {
+            combined: false,
+            after_setup: None,
+            names,
+            other: Snapshot::default(),
+            previous: None,
+            initial_question: None,
+            window_rank: Default::default(),
+            other_feed: None,
+            pending: None,
+            tools: tools::Tools::start(demo, side),
+            appearance: if demo {
+                Appearance::default()
+            } else {
+                Appearance::read()
+            },
+            change_location: false,
+            open_tool: None,
             data,
             demo,
             side,
-            quick,
-            popup: quick,
             inbox: false,
             chosen,
+            new_local: native::active(),
+            other_choice: String::new(),
+            other_preference_pending: false,
             query: String::new(),
             pos: 0,
             start: 0,
-            metrics: if demo {
-                [Some(8), Some(16), Some(3250000), Some(48000)]
-            } else {
-                [None; 4]
-            },
+            monitors: hosts::monitors(demo),
+            activity: None,
+            stats_only: false,
+            local_meter: None,
             offline: false,
             targets: vec![],
+            hovered: None,
             born: Instant::now(),
             motion: !side && env::var_os("DEV_REDUCE_MOTION").is_none(),
             tabs: !demo && client::tabs_enabled(),
@@ -218,61 +418,202 @@ impl Picker {
             reconnect: false,
         }
     }
-    fn update(&mut self, mut data: Snapshot) {
-        if data.stamp < self.data.stamp {
-            return;
+    pub fn start_inbox(&mut self, offline: bool) {
+        self.inbox = true;
+        self.offline = offline;
+        if offline {
+            self.monitors[native::active() as usize].lost = true;
         }
-        let current = self.rows().get(self.pos).cloned();
-        data.tabs.sort_by_key(|t| {
-            self.data
-                .tabs
-                .iter()
-                .position(|v| v.target == t.target)
-                .unwrap_or(usize::MAX)
-        });
-        self.data = data;
-        if let Some(old) = current
-            && let Some(i) = self.rows().iter().position(|r| r == &old)
+    }
+    pub fn start_stats(&mut self, local: bool) {
+        self.stats_only = true;
+        self.activity = Some(hosts::Activity::new(local));
+    }
+    fn update(&mut self, data: Snapshot) {
+        self.receive(native::active(), data)
+    }
+    fn order_by(&mut self, col: Column) -> Result<()> {
+        let selected = self.rows().get(self.pos).cloned();
+        let mut next = self.appearance;
+        (next.order, next.reverse) = match col {
+            Column::Original => (Column::Original, false),
+            _ if col != next.order => (col, matches!(col, Column::Activity | Column::Visited)),
+            _ if next.reverse == (matches!(col, Column::Activity | Column::Visited)) => {
+                (col, !next.reverse)
+            }
+            _ => (Column::Original, false),
+        };
+        if !self.demo {
+            private(&Appearance::path(), toml::to_string(&next)?.as_bytes())?;
+        }
+        self.appearance = next;
+        if let Some(row) = selected
+            && let Some(i) = self.rows().iter().position(|r| *r == row)
         {
             self.pos = i;
         }
+        Ok(())
+    }
+    fn attention(&self) -> usize {
+        self.all().filter(|t| t.attention).count()
+            + self.tools.reading.questions.as_ref().map_or(0, |q| q.len())
+    }
+    fn refresh_tools(&mut self) -> bool {
+        let Some(new) = self.tools.latest() else {
+            return false;
+        };
+        let changed = self.inbox && new.questions != self.tools.reading.questions;
+        let old = if changed {
+            self.rows().get(self.pos).cloned()
+        } else {
+            None
+        };
+        self.tools.reading = new;
+        if let Some(row) = old
+            && let Some(pos) = self.rows().iter().position(|r| *r == row)
+        {
+            self.pos = pos;
+        }
+        changed
     }
     fn rows(&self) -> Vec<Row> {
         let mut rows = vec![];
-        if !self.quick && !self.inbox && self.query.is_empty() {
+        if !self.inbox && self.query.is_empty() {
             rows.push(Row::New)
         }
-        for t in &self.data.tabs {
-            if (!self.inbox || t.attention)
-                && fuzzy(
-                    &format!(
-                        "{} {} {} {} {}",
-                        t.task,
-                        t.program,
-                        t.cwd,
-                        t.number(),
-                        t.state
-                    ),
-                    &self.query,
+        enum Item<'a> {
+            Session(&'a Tab),
+            Question(&'a tools::Question),
+        }
+        let mut items = self
+            .all()
+            .filter(|t| !self.inbox || t.attention)
+            .map(Item::Session)
+            .collect::<Vec<_>>();
+        if self.inbox {
+            items.extend(self.tools.questions().map(Item::Question));
+        }
+        let order = self.appearance.order;
+        if matches!(order, Column::Activity | Column::Visited) {
+            items.sort_by_key(|item| {
+                let time = match item {
+                    Item::Session(t) if order == Column::Visited => t.visited,
+                    Item::Session(t) => t.activity,
+                    Item::Question(q) if order == Column::Visited => {
+                        q.asked.saturating_mul(1_000_000)
+                    }
+                    Item::Question(q) => q.asked,
+                };
+                let rank = match item {
+                    Item::Session(t)
+                        if order == Column::Visited
+                            && time == 0
+                            && !self.window_rank.is_empty() =>
+                    {
+                        self.window_rank
+                            .get(&(t.local, t.target.clone(), t.port))
+                            .copied()
+                    }
+                    _ => None,
+                };
+                (
+                    time == 0,
+                    if self.appearance.reverse { !time } else { time },
+                    rank.map(|n| if self.appearance.reverse { n } else { !n })
+                        .unwrap_or(u32::MAX),
                 )
-            {
-                rows.push(Row::Session(t.target.clone()));
+            });
+        } else if order != Column::Original {
+            let key = |item: &Item<'_>| match item {
+                Item::Session(t) => order.key(t),
+                Item::Question(q) => q.key(order),
+            };
+            if self.appearance.reverse {
+                items.sort_by_cached_key(|item| std::cmp::Reverse(key(item)));
+            } else {
+                items.sort_by_cached_key(key);
             }
         }
-        if !self.inbox && (self.quick || !self.query.is_empty()) {
-            for a in &self.data.agents {
-                if a.installed && fuzzy(&format!("{} {} new", a.name, a.id), &self.query) {
-                    rows.push(Row::Agent(a.id.clone()))
+        for item in items {
+            match item {
+                Item::Session(t)
+                    if self.query.split_whitespace().all(|word| {
+                        t.host.to_lowercase().contains(&word.to_lowercase())
+                            || fuzzy(
+                                &format!(
+                                    "{} {} {} {} {}",
+                                    t.task,
+                                    t.program,
+                                    t.cwd,
+                                    t.number(),
+                                    t.state
+                                ),
+                                word,
+                            )
+                    }) =>
+                {
+                    rows.push(Row::Session(t.key()))
+                }
+                Item::Question(q)
+                    if self.query.is_empty()
+                        || fuzzy(
+                            &format!("{} {} {} question", q.title, q.sender, q.topic),
+                            &self.query,
+                        ) =>
+                {
+                    rows.push(Row::Question(q.id.clone()))
+                }
+                _ => {}
+            }
+        }
+        if !self.inbox && !self.query.is_empty() {
+            for local in [self.new_local, !self.new_local] {
+                let host = &self.names[local as usize];
+                for a in &self.catalog(local).agents {
+                    let label = format!("{} {} new", a.name, a.id);
+                    if a.installed
+                        && self.query.split_whitespace().all(|q| {
+                            fuzzy(&label, q)
+                                || (self.combined
+                                    && host.to_lowercase().contains(&q.to_lowercase()))
+                        })
+                    {
+                        rows.push(Row::Agent(a.id.clone(), local));
+                    }
                 }
             }
         }
         rows
     }
     fn tab(&self, id: &str) -> &Tab {
-        self.data.tabs.iter().find(|t| t.target == id).unwrap()
+        self.all().find(|t| t.key() == id).unwrap()
     }
     fn card(&self, key: &str) -> Option<&Card> {
-        self.data.agents.iter().find(|a| a.id == key)
+        self.data
+            .agents
+            .iter()
+            .chain(&self.other.agents)
+            .find(|a| a.id == key && a.installed)
+            .or_else(|| self.data.agents.iter().find(|a| a.id == key))
+    }
+    // The agent dropdown is a click target inside the first row. Hover
+    // belongs to the enclosing row even when the dropdown receives clicks.
+    fn hit(&self, column: u16, row: u16) -> Option<Action> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains((column, row).into()))
+            .map(|p| p.1)
+    }
+    fn hover(&mut self, column: u16, row: u16) {
+        self.hovered = self.hit(column, row);
+        if let Some((_, Action::At(i))) = self
+            .targets
+            .iter()
+            .find(|(r, a)| matches!(a, Action::At(_)) && r.contains((column, row).into()))
+        {
+            self.pos = *i;
+        }
     }
     fn draw(&mut self, f: &mut Frame, rows: &[Row]) {
         let area = f.area();
@@ -283,19 +624,27 @@ impl Picker {
             line(f, 0, 0, cols, "Expand terminal", DIM);
             return;
         }
+        let dense = self.appearance.compact;
         let compact = self.side || cols < 58;
-        let w = if compact {
-            cols
-        } else {
-            cols.saturating_sub(4).min(106)
-        };
-        let x = (cols - w) / 2;
-        let top = u16::from(lines >= 16);
-        let bottom = lines - 1 - top;
+        let frame = Surface::new(area, compact, self.demo);
+        let Surface {
+            x,
+            w,
+            top,
+            bottom: base,
+        } = frame;
+        let double = self.combined && !self.appearance.collapsed && !compact && lines >= 12;
+        let bottom = base - u16::from(double);
         let roomy = lines >= 18 && !compact;
-        let search = top + if roomy { 3 } else { 2 };
-        let first = if roomy { search + 5 } else { search + 2 };
-        let stride = if lines < 18 { 1 } else { 2 };
+        let search = top + if roomy && !dense { 3 } else { 2 };
+        let first = if roomy && dense {
+            search + 4
+        } else if roomy {
+            search + 5
+        } else {
+            search + 2
+        };
+        let stride = if lines < 18 || dense { 1 } else { 2 };
         let page = ((bottom - first).max(1) / stride).max(1) as usize;
         self.page = page;
         self.pos = self.pos.min(rows.len().saturating_sub(1));
@@ -304,38 +653,25 @@ impl Picker {
             .min(self.pos)
             .max((self.pos + 1).saturating_sub(page))
             .min(rows.len().saturating_sub(page));
-        let attention = self.data.tabs.iter().filter(|t| t.attention).count();
-        let count = if self.inbox || self.quick || !self.query.is_empty() {
+        let attention = self.attention();
+        let queue_unknown = self.tools.queue && self.tools.reading.questions.is_none();
+        let count = if self.inbox || !self.query.is_empty() {
             rows.len()
         } else {
-            self.data.tabs.len()
+            self.all().count()
         };
-        let title = if self.quick {
-            "Switch"
-        } else if self.inbox {
+        let title = if self.inbox {
             "Inbox"
+        } else if self.demo && self.combined {
+            "Tour"
         } else {
             "Sessions"
         };
-        line(f, x + 1, top, 1, "◈", MINT);
-        line(f, x + 4, top, 8, "dev", FG);
-        if !compact {
-            line(f, x + 10, top, 2, "/", FAINT);
-            line(f, x + 13, top, 10, title, SOFT);
-            if w >= 66 {
-                line(f, x + 24, top, 8, &format!("{count:>2}"), DIM);
-            }
-        }
-        let mx = x + w - if compact { 5 } else { 13 };
-        let menu = if compact {
-            " ••• "
-        } else {
-            " ••• Actions "
-        };
-        let menu_area = Rect::new(mx, top, if compact { 5 } else { 13 }, 1);
-        paint(f, menu_area, PANEL);
-        line(f, mx, top, menu_area.width, menu, SOFT);
-        self.targets.push((menu_area, Action::Menu));
+        frame.brand(f, if compact { "" } else { title }, count);
+        let menu = frame.actions(f, compact, self.hovered == Some(Action::Menu));
+        let mx = menu.x;
+        self.targets
+            .push((Rect::new(mx, 0, menu.width, top + 1), Action::Menu));
         let inbox = if self.inbox {
             if compact {
                 "All".to_owned()
@@ -343,9 +679,34 @@ impl Picker {
                 "All sessions".to_owned()
             }
         } else {
-            format!("Inbox  {attention}")
+            format!("Inbox  {attention}{}", if queue_unknown { "+" } else { "" })
         };
         let ix = mx.saturating_sub(if compact { 10 } else { 16 });
+        if !compact && ix >= x + 44 {
+            let link = if self.inbox && self.tools.queue {
+                Some((Action::History, "History".into()))
+            } else if self.tools.meter {
+                Some((Action::Drawdown, self.tools.reading.label()))
+            } else {
+                None
+            };
+            if let Some((action, label)) = link {
+                let left = ix - 15;
+                line(
+                    f,
+                    left,
+                    top,
+                    14,
+                    &label,
+                    if self.hovered == Some(action) {
+                        MINT
+                    } else {
+                        SOFT
+                    },
+                );
+                self.targets.push((Rect::new(left, 0, 14, top + 1), action));
+            }
+        }
         if ix >= x + 8 {
             line(
                 f,
@@ -353,71 +714,149 @@ impl Picker {
                 top,
                 mx - ix - 1,
                 &inbox,
-                if attention > 0 && !self.inbox {
+                if self.hovered == Some(Action::Inbox) {
+                    MINT
+                } else if attention > 0 && !self.inbox {
                     GOLD
                 } else {
                     SOFT
                 },
             );
             self.targets
-                .push((Rect::new(ix, top, mx - ix - 1, 1), Action::Inbox));
+                .push((Rect::new(ix, 0, mx - ix - 1, top + 1), Action::Inbox));
         }
-        if roomy {
-            let bar = Rect::new(x, search - 1, w, 3);
-            paint(f, bar, FIELD);
-            f.render_widget(
-                Block::bordered()
-                    .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(Style::new().fg(if self.query.is_empty() { RULE } else { MINT })),
-                bar,
-            );
-        }
-        let offset = if roomy { 3 } else { 1 };
-        line(f, x + offset, search, 1, "›", MINT);
-        let placeholder = if compact {
+        let hint = if compact {
             "Search…"
         } else if self.inbox {
-            "Search inbox…"
+            if queue_unknown {
+                "Search inbox…   ·   Queue unavailable"
+            } else {
+                "Search inbox…"
+            }
         } else {
             "Search sessions and agents…"
-        };
-        let label = if self.query.is_empty() {
-            placeholder.to_owned()
-        } else {
-            format!("{}▏", self.query)
         };
         let counter = if rows.len() > page {
             format!("{} / {}", self.pos + 1, rows.len())
         } else {
             String::new()
         };
-        let counter_width = if counter.is_empty() { 0 } else { 11 };
-        line(
+        let border = u16::from(roomy && !dense);
+        frame.search(
             f,
-            x + offset + 3,
-            search,
-            w.saturating_sub(offset + 5 + counter_width),
-            &label,
-            if self.query.is_empty() { DIM } else { FG },
+            Rect::new(x, search - border, w, 1 + 2 * border),
+            &self.query,
+            hint,
+            !self.query.is_empty(),
+            &counter,
         );
-        if !counter.is_empty() {
-            line(f, x + w - 11, search, 10, &counter, DIM);
-        }
-        let project = w >= 91 && !compact;
-        let agent_width = if w >= 76 { 18 } else { 15 };
-        let status_width = if w >= 66 { 16 } else { 11 };
-        let agent_x = w.saturating_sub(status_width + agent_width + 3);
-        let project_x = if project { agent_x - 18 } else { agent_x };
+        let today = chrono::Local::now().date_naive();
+        let full_date = w >= 104 && !compact;
+        let time_width = if full_date { 15 } else { 8 };
+        let project = full_date && (!self.inbox || w >= 120);
+        let agent_width = if w >= 120 {
+            17
+        } else if w >= 74 {
+            14
+        } else {
+            12
+        };
+        let status_width = if w >= 74 { 16 } else { 11 };
+        let time_x = w.saturating_sub(status_width + time_width + 2);
+        let agent_x = time_x.saturating_sub(agent_width);
+        let show_host = w >= 66 && !compact;
+        let host_x = if !show_host {
+            agent_x
+        } else if w >= 116 {
+            agent_x - 21
+        } else if w >= 89 {
+            agent_x - 15
+        } else {
+            agent_x - 11
+        };
+        let project_x = if project { host_x - 13 } else { host_x };
         let task_x = if compact { 4 } else { 6 };
-        let task_end = if compact { w - 1 } else { project_x - 2 };
+        let task_end = if compact && dense && w >= 27 {
+            w - 6
+        } else if compact {
+            w - 1
+        } else {
+            project_x - 2
+        };
         if roomy {
             let y = first - 2;
-            line(f, x + task_x, y, 12, "SESSION", DIM);
-            if project {
-                line(f, x + project_x, y, 12, "PROJECT", DIM);
+            for (col, offset, end, title) in [
+                (
+                    Column::Session,
+                    task_x,
+                    project_x,
+                    if self.inbox { "ITEM" } else { "SESSION" },
+                ),
+                (
+                    Column::Project,
+                    project_x,
+                    host_x,
+                    if self.inbox { "CONTEXT" } else { "PROJECT" },
+                ),
+                (Column::Host, host_x, agent_x, "HOST"),
+                (Column::Agent, agent_x, time_x, "AGENT"),
+                (
+                    if self.appearance.order == Column::Activity {
+                        Column::Activity
+                    } else {
+                        Column::Visited
+                    },
+                    time_x,
+                    w - status_width,
+                    if !full_date {
+                        "TIME"
+                    } else if self.appearance.order == Column::Activity {
+                        "LAST ACTIVE"
+                    } else if self.inbox {
+                        "VISIT / ASK"
+                    } else {
+                        "LAST VISITED"
+                    },
+                ),
+                (Column::Status, w - 10, w, "STATUS"),
+            ] {
+                if end <= offset {
+                    continue;
+                }
+                let active = self.appearance.order == col;
+                let tone = if active || self.hovered == Some(Action::Sort(col)) {
+                    MINT
+                } else {
+                    DIM
+                };
+                let hit_start = if col == Column::Status {
+                    w - status_width
+                } else {
+                    offset
+                };
+                self.targets.push((
+                    Rect::new(x + hit_start, y, end - hit_start, 1),
+                    Action::Sort(col),
+                ));
+                let label = if active {
+                    format!(
+                        "{title} {}",
+                        if self.appearance.reverse {
+                            "↓"
+                        } else {
+                            "↑"
+                        }
+                    )
+                } else {
+                    title.to_string()
+                };
+                let left = if col == Column::Status {
+                    w - 2 - Line::from(label.as_str()).width() as u16
+                } else {
+                    offset
+                };
+                line(f, x + left, y, end - left, &label, tone);
             }
-            line(f, x + agent_x, y, 10, "AGENT", DIM);
-            line(f, x + w - 8, y, 6, "STATUS", DIM);
         }
         if rows.is_empty() {
             line(
@@ -425,7 +864,11 @@ impl Picker {
                 x + 2,
                 first,
                 w - 3,
-                if self.inbox && self.query.is_empty() {
+                if self.inbox && queue_unknown {
+                    "Question queue unavailable. No matching sessions."
+                } else if self.inbox && self.offline {
+                    "Session feed offline. No matching questions."
+                } else if self.inbox && self.query.is_empty() {
                     "Nothing needs you right now."
                 } else {
                     "No matching sessions"
@@ -437,40 +880,90 @@ impl Picker {
         for (i, row) in rows.iter().enumerate().skip(self.start).take(page) {
             let y = first + (i - self.start) as u16 * stride;
             let focus = self.pos == i;
+            let local = match row {
+                Row::Agent(_, local) => *local,
+                Row::Session(id) => self.tab(id).local,
+                Row::New | Row::Question(_) => self.new_local,
+            };
+            let question = match row {
+                Row::Question(id) => self.tools.question(id),
+                _ => None,
+            };
+            let is_launcher = matches!(row, Row::New);
+            let host_label = &self.names[local as usize];
             let (name, folder, agent, state, active) = match row {
                 Row::Session(id) => {
                     let t = self.tab(id);
                     (
-                        t.task.clone(),
+                        if t.unread > 0 {
+                            format!("✉ {}  {}", t.unread, t.task)
+                        } else {
+                            t.task.clone()
+                        },
                         basename(&t.cwd),
                         t.program.clone(),
                         t.state.clone(),
                         t.port.to_string() == self.active,
                     )
                 }
-                Row::New | Row::Agent(_) => {
-                    let key = if let Row::Agent(k) = row {
+                Row::Question(_) => {
+                    let Some(q) = question else { continue };
+                    (
+                        q.title.clone(),
+                        q.topic.clone(),
+                        q.sender.clone(),
+                        "Question".into(),
+                        false,
+                    )
+                }
+                Row::New | Row::Agent(..) => {
+                    let key = if let Row::Agent(k, _) = row {
                         k
                     } else {
                         &self.chosen
                     };
-                    let Some(a) = self.card(key) else { continue };
+                    let catalog = self.catalog(local);
+                    let card = catalog.agents.iter().find(|a| a.id == *key);
+                    let label = card
+                        .or_else(|| self.card(key))
+                        .map_or("Agent", |a| a.name.as_str());
+                    let status =
+                        if local != native::active() && !self.demo && self.other_feed.is_none() {
+                            if self.pending.is_some() {
+                                "Connecting…"
+                            } else if self.monitors[local as usize].lost {
+                                "Reconnect"
+                            } else {
+                                "Set up…"
+                            }
+                        } else {
+                            card.filter(|a| a.installed)
+                                .map_or("Choose agent", |a| a.state.as_str())
+                        };
                     let title = if matches!(row, Row::New) && !compact {
                         "New session".to_owned()
                     } else {
-                        format!("New {}", a.name)
+                        format!("New {label}")
                     };
                     (
                         title,
-                        basename(&self.data.workspace),
-                        a.name.clone(),
-                        a.state.clone(),
+                        basename(&catalog.workspace),
+                        label.to_owned(),
+                        status.to_owned(),
                         false,
                     )
                 }
             };
-            let new = !matches!(row, Row::Session(_));
+            let new = matches!(row, Row::New | Row::Agent(..));
             let (mark, color) = match state.as_str() {
+                "Question" => (
+                    "?",
+                    if question.is_some_and(|q| q.blocking) {
+                        CORAL
+                    } else {
+                        GOLD
+                    },
+                ),
                 "Working" => ("●", MINT),
                 "Ready" => ("○", MINT),
                 "Review" => ("◇", GOLD),
@@ -482,9 +975,14 @@ impl Picker {
             };
             let h = if compact { stride } else { 1 };
             let rec = Rect::new(x, y, w, h);
-            self.targets.push((rec, Action::At(i)));
+            // Include the spacer in the hit area. Fast pointer moves can skip
+            // the single painted line, especially on the way up the list.
+            self.targets
+                .push((Rect::new(x, y, w, stride), Action::At(i)));
             if focus {
                 paint(f, rec, ACTIVE);
+            } else if self.appearance.stripes && i % 2 == 1 {
+                paint(f, rec, STRIPE);
             }
             if focus || active {
                 for r in y..y + h {
@@ -506,19 +1004,95 @@ impl Picker {
             } else {
                 TEXT
             };
-            line(f, x + task_x, y, task_end - task_x, &name, title_color);
+            let row_end = if compact && !new && w >= 27 {
+                task_end - 6
+            } else {
+                task_end
+            };
+            let inline_host = new && self.combined && !show_host;
+            let host_width = if inline_host {
+                ((task_end - task_x) / 2).min(22)
+            } else {
+                0
+            };
+            line(
+                f,
+                x + task_x,
+                y,
+                row_end - task_x - host_width,
+                &name,
+                title_color,
+            );
+            if inline_host || (show_host && new && self.combined) {
+                let (left, width) = if inline_host {
+                    (task_end - host_width, host_width)
+                } else {
+                    (host_x, agent_x - host_x - 1)
+                };
+                let left = x + left;
+                if is_launcher {
+                    self.targets
+                        .push((Rect::new(left, y, width, 1), Action::NextHost));
+                    line(f, left, y, 2, "↔", MINT);
+                }
+                let offset = if is_launcher { 2 } else { 0 };
+                line(
+                    f,
+                    left + offset,
+                    y,
+                    width - offset,
+                    host_label,
+                    if focus { MINT } else { SOFT },
+                );
+            }
             if focus {
                 f.buffer_mut().set_style(
                     Rect::new(x + task_x, y, task_end - task_x, 1),
                     Style::new().bold(),
                 );
             }
+            let time = match row {
+                Row::Session(id) if self.appearance.order == Column::Activity => {
+                    Some(self.tab(id).activity)
+                }
+                Row::Session(id) => Some(self.tab(id).visited / 1_000_000),
+                _ => question.map(|q| q.asked),
+            };
+            if let Some(time) = time
+                && (!compact || w >= 27)
+            {
+                let text = activity_label(time, today, full_date);
+                let (offset, width) = if compact {
+                    (row_end + 1, 5)
+                } else {
+                    (time_x, time_width - 1)
+                };
+                line(
+                    f,
+                    x + offset,
+                    y,
+                    width,
+                    &text,
+                    if focus { FG } else { SOFT },
+                );
+            }
             if compact {
-                if h == 2 {
+                if dense && w >= 27 {
+                    let tag = if new {
+                        String::from(" + ")
+                    } else {
+                        agent.chars().take(3).collect::<String>()
+                    };
+                    line(f, x + w - 4, y, 3, &tag, if focus { MINT } else { DIM });
+                } else if h == 2 {
                     let sub = if new {
                         format!("{}  ·  {}", folder, state)
                     } else {
-                        format!("{agent}  ·  {state}")
+                        if let Row::Session(id) = row {
+                            format!("{}  ·  {agent}  ·  {state}", self.tab(id).host)
+                        } else {
+                            format!("{agent}  ·  {state}")
+                        }
                     };
                     line(
                         f,
@@ -530,12 +1104,27 @@ impl Picker {
                     );
                 }
             } else {
+                if show_host && !(new && self.combined) {
+                    let host = match row {
+                        Row::Session(id) => self.tab(id).host.as_str(),
+                        Row::Question(_) => "—",
+                        _ => &self.names[native::active() as usize],
+                    };
+                    line(
+                        f,
+                        x + host_x,
+                        y,
+                        agent_x - host_x - 1,
+                        host,
+                        if focus { FG } else { SOFT },
+                    );
+                }
                 if project {
                     line(
                         f,
                         x + project_x,
                         y,
-                        16,
+                        host_x - project_x - 1,
                         &folder,
                         if focus { SOFT } else { DIM },
                     );
@@ -593,6 +1182,18 @@ impl Picker {
                 );
             }
         }
+        if !compact && last + 1 < bottom && self.query.is_empty() && !self.inbox {
+            let tip = if self.demo && self.combined {
+                Some("Tour   ·   ← → Change host    Tab Cycle agent    Enter Try    Esc Exit")
+            } else if !self.demo && self.all().next().is_none() {
+                Some("Select New session to begin. Close the tab and run dev to return.")
+            } else {
+                None
+            };
+            if let Some(tip) = tip {
+                line(f, x + task_x, last + 1, w - task_x, tip, DIM);
+            }
+        }
         if compact && self.offline {
             line(f, x + 1, bottom, w - 2, "Offline", CORAL);
         } else if compact {
@@ -603,7 +1204,7 @@ impl Picker {
                 w - 2,
                 &format!(
                     "{count} {}",
-                    if self.inbox || self.quick || !self.query.is_empty() {
+                    if self.inbox || !self.query.is_empty() {
                         "shown"
                     } else {
                         "sessions"
@@ -612,52 +1213,30 @@ impl Picker {
                 DIM,
             );
         } else {
-            paint(f, Rect::new(x, bottom, w, 1), STATS);
-            let metric = stats(self.metrics, w);
-            if self.offline {
-                line(f, x + 2, bottom, 16, "Offline", CORAL);
-            } else if self.metrics[0].is_none() {
-                line(f, x + 2, bottom, 16, "Connecting…", DIM);
-            } else {
-                let fields = metric.split("   CPU ").collect::<Vec<_>>();
-                line(f, x + 2, bottom, 13, fields[0], MINT);
-                line(
-                    f,
-                    x + if w >= 72 { 24 } else { 18 },
-                    bottom,
-                    12,
-                    &format!("CPU {:>3}%", self.metrics[1].unwrap_or(0).min(100)),
-                    SOFT,
-                );
-                if w >= 62 {
-                    line(
-                        f,
-                        x + w - 29,
-                        bottom,
-                        12,
-                        &format!("↓ {}", rate(self.metrics[2])),
-                        SOFT,
-                    );
-                    line(
-                        f,
-                        x + w - 13,
-                        bottom,
-                        12,
-                        &format!("↑ {}", rate(self.metrics[3])),
-                        SOFT,
-                    );
-                } else {
-                    line(
-                        f,
-                        x + w - 13,
-                        bottom,
-                        12,
-                        &format!("↓ {}", rate(self.metrics[2])),
-                        SOFT,
-                    );
-                }
+            self.draw_hosts(f, x, bottom, w, double);
+        }
+    }
+
+    fn workflows(&self, local: bool, tab: Option<&Tab>) -> Vec<MenuItem> {
+        let adapters = self
+            .catalog(local)
+            .agents
+            .iter()
+            .filter(|a| a.installed && a.tasks)
+            .count();
+        let mut items = Vec::new();
+        if adapters >= 2 {
+            items.push((Action::Parallel, "Run in parallel…", "Ctrl P"));
+        }
+        if let Some(t) = tab {
+            if !t.tree.is_empty() {
+                items.push((Action::Compare, "Compare changes", "Ctrl D"));
+            }
+            if adapters > 0 {
+                items.push((Action::Handoff, "Hand off to…", "Ctrl G"));
             }
         }
+        items
     }
 
     fn action(
@@ -671,8 +1250,14 @@ impl Picker {
         } else {
             None
         };
-        let select = |tasks: bool| -> Vec<(String, Color)> {
-            self.data
+        let launch_host = match row {
+            Some(Row::Agent(_, local)) => *local,
+            _ => self.new_local,
+        };
+        let owner = tab.as_ref().map_or(launch_host, |t| t.local);
+        let select = |picker: &Self, tasks: bool| -> Vec<(String, Color)> {
+            picker
+                .catalog(if tasks { owner } else { picker.new_local })
                 .agents
                 .iter()
                 .filter(|a| !tasks || a.tasks && a.installed)
@@ -691,43 +1276,186 @@ impl Picker {
                 .collect()
         };
         match action {
+            Action::NextHost => self.flip_host(),
+            Action::Location if !self.demo && !self.side => {
+                self.after_setup = None;
+                self.change_location = true;
+            }
+            Action::Location => {}
+            Action::Host(_) | Action::Hosts => {
+                let local = match action {
+                    Action::Host(local) => local,
+                    _ => native::active(),
+                };
+                if !self.demo && env::var_os("TMUX").is_some() {
+                    self.open_tool = Some(if local { "stats-local" } else { "stats-remote" });
+                } else {
+                    self.activity = Some(hosts::Activity::new(local))
+                }
+            }
+            Action::Collapse => {
+                self.appearance.collapsed = !self.appearance.collapsed;
+                if !self.demo {
+                    private(
+                        &Appearance::path(),
+                        toml::to_string(&self.appearance)?.as_bytes(),
+                    )?;
+                }
+            }
+            Action::Sort(c) => self.order_by(c)?,
+            Action::History => {
+                if desk::show(term, desk::Report::History, self.demo, true)? == desk::Exit::Sessions
+                {
+                    self.home();
+                }
+                self.tools.request_refresh();
+            }
+            Action::Drawdown => self.open_tool = Some("drawdown"),
+            Action::Order => {
+                let cols = [
+                    Column::Original,
+                    Column::Session,
+                    Column::Project,
+                    Column::Host,
+                    Column::Agent,
+                    Column::Status,
+                    Column::Visited,
+                    Column::Activity,
+                ];
+                let options = options_for(&[
+                    "Original order",
+                    "Session",
+                    "Project",
+                    "Host",
+                    "Agent",
+                    "Status · attention first",
+                    "Last visited · newest first",
+                    "Last active · newest first",
+                ]);
+                let current = cols
+                    .iter()
+                    .position(|c| *c == self.appearance.order)
+                    .unwrap_or(0);
+                let index = choose(
+                    self,
+                    term,
+                    "Sort by · select again to reverse or reset",
+                    &options,
+                    current,
+                )?;
+                self.order_by(cols[index])?;
+            }
+            Action::Appearance => {
+                let options = options_for(&[
+                    if self.appearance.compact {
+                        "Use spacious rows"
+                    } else {
+                        "Use compact rows"
+                    },
+                    if self.appearance.stripes {
+                        "Hide zebra stripes"
+                    } else {
+                        "Show zebra stripes"
+                    },
+                    if self.tabs {
+                        "Hide side tabs"
+                    } else {
+                        "Show side tabs"
+                    },
+                    if self.appearance.collapsed {
+                        "Expand host stats"
+                    } else {
+                        "Collapse host stats"
+                    },
+                ]);
+                let choice = choose(self, term, "Appearance", &options, 0)?;
+                return self.action(
+                    term,
+                    [
+                        Action::Density,
+                        Action::Stripes,
+                        Action::Tabs,
+                        Action::Collapse,
+                    ][choice],
+                    row,
+                );
+            }
+            Action::Density | Action::Stripes => {
+                let mut next = self.appearance;
+                if action == Action::Density {
+                    next.compact = !next.compact
+                } else {
+                    next.stripes = !next.stripes
+                }
+                if !self.demo {
+                    private(&Appearance::path(), toml::to_string(&next)?.as_bytes())?;
+                }
+                self.appearance = next;
+                self.hovered = None;
+            }
+            Action::Workflows => {
+                let items = self.workflows(owner, tab.as_ref());
+                let next = menu_action(self, term, "Workflows", &items)?;
+                return self.action(term, next, row);
+            }
             Action::Menu => {
                 let mut items = Vec::new();
                 let heading = if let Some(t) = &tab {
                     items.push((Action::At(self.pos), "Open session", "Enter"));
                     items.push((Action::Details, "Session details", ""));
-                    items.push((Action::Handoff, "Hand off to…", "Ctrl G"));
-                    if !t.tree.is_empty() {
-                        items.push((Action::Compare, "Compare changes", "Ctrl D"));
-                    }
                     format!("{}  ·  {}", t.number(), t.task)
                 } else {
                     if row.is_some() {
-                        items.push((Action::At(self.pos), "Open", "Enter"));
+                        let label = if matches!(row, Some(Row::Question(_))) {
+                            "Read question"
+                        } else {
+                            "Open"
+                        };
+                        items.push((Action::At(self.pos), label, "Enter"));
+                    }
+                    if matches!(row, Some(Row::New)) && self.combined {
+                        items.push((Action::NextHost, "Change host", "← →"));
                     }
                     "Actions".into()
                 };
+                if !matches!(row, Some(Row::Question(_)))
+                    && !self.workflows(owner, tab.as_ref()).is_empty()
+                {
+                    items.push((Action::Workflows, "Workflows…", ""));
+                }
+                if self.inbox && self.tools.queue {
+                    items.push((Action::History, "Question history…", ""));
+                }
+                if !self.demo && !self.side {
+                    items.push((Action::Drawdown, "Drawdown…", ""));
+                }
                 items.extend([
                     (Action::Agents, "Choose agent…", "Ctrl A"),
-                    (Action::Quick, "Switch session", "Ctrl K"),
+                    (Action::Home, "Session picker", "Ctrl K"),
                     (
                         Action::Inbox,
                         if self.inbox { "All sessions" } else { "Inbox" },
                         "Ctrl O",
                     ),
-                    (Action::Parallel, "Run in parallel…", "Ctrl P"),
-                    (
-                        Action::Tabs,
-                        if self.tabs {
-                            "Hide side tabs"
-                        } else {
-                            "Show side tabs"
-                        },
-                        "Ctrl T",
-                    ),
+                    (Action::Appearance, "Appearance…", ""),
+                    (Action::Hosts, "Host activity…", ""),
+                    (Action::Order, "Sort by…", "Ctrl S"),
                     (Action::Refresh, "Refresh", "Ctrl R"),
                 ]);
-                if !self.data.tabs.is_empty() {
+                if !self.demo && !self.side {
+                    items.push((
+                        Action::Location,
+                        if native::active() {
+                            "Switch to SSH…"
+                        } else if cfg!(target_os = "macos") {
+                            "Switch to this Mac…"
+                        } else {
+                            "Switch to local…"
+                        },
+                        "Ctrl L",
+                    ));
+                }
+                if !matches!(row, Some(Row::Question(_))) && self.all().next().is_some() {
                     items.push((
                         Action::Close,
                         if tab.is_some() {
@@ -738,46 +1466,58 @@ impl Picker {
                         "Ctrl X",
                     ));
                 }
-                let options = items
-                    .iter()
-                    .map(|(_, label, key)| (format!("{label:<34}{key:>9}"), TEXT))
-                    .collect::<Vec<_>>();
-                let index = choose(self, term, &heading, &options, 0)?;
-                return self.action(term, items[index].0, row);
+                let next = menu_action(self, term, &heading, &items)?;
+                return self.action(term, next, row);
             }
             Action::Details => {
                 if let Some(t) = tab {
+                    let mail = if t.unread > 0 {
+                        format!("\nAgent mail    {} waiting · dev agents inbox", t.unread)
+                    } else {
+                        String::new()
+                    };
                     info(
                         self,
                         term,
-                        &format!("{}   {}", t.number(), t.task),
+                        &format!("{}  ·  {}   {}", t.host, t.number(), t.task),
                         &format!(
-                            "{}   ·   {}   ·   {}\n\n{}\nPreview     localhost:{}",
+                            "{}   ·   {}   ·   {}\n\n{}\nLast active   {}\nPreview       localhost:{}{mail}",
                             t.program,
                             t.state,
                             if t.attached { "Attached" } else { "Detached" },
                             t.cwd,
+                            activity_time(t.activity).map_or_else(
+                                || "Unknown".to_owned(),
+                                |dt| dt.format("%Y-%m-%d %H:%M:%S %:z").to_string()
+                            ),
                             t.port
                         ),
                     )?;
                 }
             }
 
-            Action::Refresh if self.offline => self.reconnect = true,
-            Action::Refresh => self.refresh()?,
-            Action::Quick => {
-                self.quick = !self.quick;
-                self.inbox = false;
-                self.reset();
+            Action::Refresh => {
+                self.tools.request_refresh();
+                if !self.demo && self.combined && self.pending.is_none() && native::ready() {
+                    self.connect_other();
+                }
+                if self.offline {
+                    self.reconnect = true;
+                } else {
+                    self.refresh()?;
+                }
             }
+            Action::Home => self.home(),
             Action::Inbox => {
+                if !self.inbox {
+                    self.tools.request_refresh();
+                }
                 self.inbox = !self.inbox;
-                self.quick = false;
                 self.reset();
             }
             Action::Cycle => {
                 let keys = self
-                    .data
+                    .catalog(self.new_local)
                     .agents
                     .iter()
                     .filter(|a| a.installed)
@@ -790,7 +1530,6 @@ impl Picker {
                     .clone();
                 }
                 self.inbox = false;
-                self.quick = false;
                 self.reset();
             }
             Action::Tabs => {
@@ -813,20 +1552,31 @@ impl Picker {
                 }
             }
             Action::Agents => {
-                let mut options = select(false);
+                let local = launch_host;
+                if local != self.new_local {
+                    self.flip_host();
+                }
+                if local != native::active() && !self.demo && self.other_feed.is_none() {
+                    if local && !native::ready() {
+                        self.change_location = true;
+                        return Ok(None);
+                    }
+                    self.ensure_connected(local)?;
+                }
+                let mut options = select(self, false);
                 options.push(("+ Add agent".into(), MINT));
                 let i = choose(
                     self,
                     term,
                     "Choose an agent",
                     &options,
-                    self.data
+                    self.catalog(local)
                         .agents
                         .iter()
                         .position(|a| a.id == self.chosen)
                         .unwrap_or(0),
                 )?;
-                if let Some(a) = self.data.agents.get(i) {
+                if let Some(a) = self.catalog(local).agents.get(i) {
                     ensure!(a.installed, "Install this command on the host first.");
                     self.chosen = a.id.clone();
                 } else {
@@ -835,7 +1585,7 @@ impl Picker {
                     let command = input(
                         self,
                         term,
-                        "Command on host",
+                        "Agent command",
                         "Use a trusted executable and literal arguments. Keep credentials out of the command.",
                         "",
                     )?;
@@ -856,22 +1606,31 @@ impl Picker {
                     confirm(
                         self,
                         term,
-                        "Add agent",
+                        &format!("Add agent on {}", self.names[local as usize]),
                         &format!("{name}\n{command}\n{warm} spares will start automatically."),
                     )?;
-                    let response = client::rpc(
-                        json!({"action":"add","name":name,"command":command,"warm":warm,"positional":positional}),
-                    )?;
+                    let response = native::at(local, || {
+                        client::rpc(
+                            json!({"action":"add","name":name,"command":command,"warm":warm,"positional":positional}),
+                        )
+                    })?;
                     self.chosen = text(&response, "chosen");
-                    self.refresh()?;
+                    let data = native::at(local, || client::rpc(json!({"action":"refresh"})))?;
+                    self.receive(local, serde_json::from_value(data)?);
                 }
                 self.inbox = false;
-                self.quick = false;
                 self.reset();
             }
             Action::Parallel => {
+                if !self.demo && owner && !native::ready() {
+                    self.change_location = true;
+                    return Ok(None);
+                }
+                if !self.demo {
+                    self.ensure_connected(owner)?;
+                }
                 let agents = self
-                    .data
+                    .catalog(owner)
                     .agents
                     .iter()
                     .filter(|a| a.tasks && a.installed)
@@ -911,7 +1670,7 @@ impl Picker {
                 let repo = input(
                     self,
                     term,
-                    "Git repository on host",
+                    "Git repository",
                     "Start from the same committed HEAD in separate worktrees.",
                     tab.as_ref().map_or("~/", |t| &t.cwd),
                 )?;
@@ -920,19 +1679,21 @@ impl Picker {
                 confirm(
                     self,
                     term,
-                    "Start parallel sessions",
+                    &format!("Start parallel sessions on {}", self.names[owner as usize]),
                     &format!(
                         "{}\n{repo}\n\n{task}\n\nEach agent gets its own branch. Uncommitted files stay behind. Providers may charge for usage.",
                         chosen.join(", ")
                     ),
                 )?;
                 ensure!(!self.demo, "Demo only");
-                let reply = client::rpc(
-                    json!({"action":"parallel","agents":chosen,"repo":repo,"task":task}),
-                )?;
-                self.refresh()?;
+                let reply = native::at(owner, || {
+                    client::rpc(
+                        json!({"action":"parallel","agents":chosen,"repo":repo,"task":task}),
+                    )
+                })?;
+                let fresh = native::at(owner, || client::rpc(json!({"action":"refresh"})))?;
+                self.receive(owner, serde_json::from_value(fresh)?);
                 self.inbox = false;
-                self.quick = false;
                 self.reset();
                 info(
                     self,
@@ -947,7 +1708,9 @@ impl Picker {
                     "Atlas  /  Codex\n  src/cards.rs   |  18 +++++++++++\n  1 file changed\n\nAtlas  /  Pi\n  src/cards.rs   |  12 +++++++\n  1 file changed".into()
                 } else {
                     text(
-                        &client::rpc(json!({"action":"compare","source":tab.reference()}))?,
+                        &native::at(owner, || {
+                            client::rpc(json!({"action":"compare","source":tab.reference()}))
+                        })?,
                         "text",
                     )
                 };
@@ -955,11 +1718,11 @@ impl Picker {
             }
             Action::Handoff => {
                 let tab = tab.context("Highlight a session to hand off.")?;
-                let options = select(true);
+                let options = select(self, true);
                 ensure!(!options.is_empty(), "No task adapters configured.");
                 let i = choose(self, term, "Hand off to", &options, 0)?;
                 let a = self
-                    .data
+                    .catalog(owner)
                     .agents
                     .iter()
                     .filter(|a| a.tasks && a.installed)
@@ -968,7 +1731,7 @@ impl Picker {
                 let cwd = input(
                     self,
                     term,
-                    "Project directory on host",
+                    "Project directory",
                     "Check this path if the agent changed projects.",
                     if tab.tree.is_empty() {
                         &tab.cwd
@@ -979,7 +1742,9 @@ impl Picker {
                 let brief = if self.demo {
                     json!({"text":format!("Continue {}\nFrom {} in {}\nGit: main at abc1234\nChanged files: src/cards.rs",tab.task,tab.program,cwd),"cwd":cwd})
                 } else {
-                    client::rpc(json!({"action":"brief","source":tab.reference(),"cwd":cwd}))?
+                    native::at(owner, || {
+                        client::rpc(json!({"action":"brief","source":tab.reference(),"cwd":cwd}))
+                    })?
                 };
                 let note = input(
                     self,
@@ -999,27 +1764,38 @@ impl Picker {
                     ),
                 )?;
                 ensure!(!self.demo, "Demo only");
-                return Ok(Some(client::rpc(
-                    json!({"action":"handoff","agent":a.id,"source":tab.reference(),"cwd":brief["cwd"],"text":message}),
-                )?));
+                let mut reply = native::at(owner, || {
+                    client::rpc(
+                        json!({"action":"handoff","agent":a.id,"source":tab.reference(),"cwd":brief["cwd"],"text":message}),
+                    )
+                })?;
+                reply["local"] = owner.into();
+                return Ok(Some(reply));
             }
+            Action::Close if matches!(row, Some(Row::Question(_))) => {}
             Action::Close => {
                 let tab = if let Some(t) = tab {
                     t
                 } else {
                     let list = self
-                        .data
-                        .tabs
-                        .iter()
-                        .map(|t| (format!("{}   {}", t.number(), t.task), rgb(&t.color)))
+                        .all()
+                        .map(|t| {
+                            (
+                                format!("{}  {}   {}", t.host, t.number(), t.task),
+                                rgb(&t.color),
+                            )
+                        })
                         .collect::<Vec<_>>();
                     ensure!(!list.is_empty(), "No open sessions");
-                    self.data.tabs[choose(self, term, "Close a terminal", &list, 0)?].clone()
+                    self.all()
+                        .nth(choose(self, term, "Close a terminal", &list, 0)?)
+                        .unwrap()
+                        .clone()
                 };
                 if choose(
                     self,
                     term,
-                    &format!("Stop {}  ·  {}?", tab.number(), tab.task),
+                    &format!("Stop {}  ·  {}  ·  {}?", tab.host, tab.number(), tab.task),
                     &[
                         ("Cancel".into(), FG),
                         ("Stop all processes in this tab".into(), CORAL),
@@ -1028,35 +1804,69 @@ impl Picker {
                 )? == 1
                 {
                     if self.demo {
-                        self.data.tabs.retain(|t| t.target != tab.target)
+                        self.data.tabs.retain(|t| t.key() != tab.key());
+                        self.other.tabs.retain(|t| t.key() != tab.key());
                     } else {
-                        self.update(client::close(&tab)?);
+                        let data = native::at(tab.local, || client::close(&tab))?;
+                        self.receive(tab.local, data);
                     }
                 }
             }
             Action::At(_) => match row {
+                Some(Row::Question(id)) => {
+                    if desk::show(term, desk::Report::Decision(id.clone()), self.demo, true)?
+                        == desk::Exit::Sessions
+                    {
+                        self.home();
+                    }
+                    self.tools.request_refresh();
+                }
                 Some(Row::Session(_)) => {
                     if !self.demo {
-                        return Ok(Some(tab.unwrap().reference()));
-                    }
-                }
-                Some(Row::Agent(_) | Row::New) => {
-                    if let Some(Row::Agent(id)) = row {
-                        self.chosen = id.clone()
-                    }
-                    if !self.demo {
-                        let data = client::rpc(json!({"action":"open","agent":self.chosen}))?;
-                        let _ = private(&state().join("agent"), self.chosen.as_bytes());
+                        let mut data = tab.unwrap().reference();
+                        data["local"] = owner.into();
                         return Ok(Some(data));
                     }
+                    self.action(term, Action::Details, row)?;
+                }
+                Some(Row::Agent(..) | Row::New) => {
+                    let (key, local) = match row {
+                        Some(Row::Agent(id, local)) => (id.clone(), *local),
+                        _ => (self.chosen.clone(), self.new_local),
+                    };
+                    if !self.demo {
+                        return self.launch(term, key, local);
+                    }
+                    let host = &self.names[local as usize];
+                    let agent = self
+                        .catalog(local)
+                        .agents
+                        .iter()
+                        .find(|a| a.id == key)
+                        .context("Choose a sample agent")?;
+                    info(
+                        self,
+                        term,
+                        "Practice launch",
+                        &format!(
+                            "{} on {host}\n{}\n\nIn a live workspace this opens a persistent terminal. Use Ctrl-K there to switch tasks. Nothing was started.",
+                            agent.name,
+                            self.catalog(local).workspace
+                        ),
+                    )?;
                 }
                 None => {}
             },
         }
         Ok(None)
     }
-    pub fn switching(&self) -> bool {
-        self.quick || self.popup || self.side
+    fn home(&mut self) {
+        self.inbox = false;
+        self.hovered = None;
+        if self.new_local != native::active() {
+            self.flip_host();
+        }
+        self.reset();
     }
     fn reset(&mut self) {
         self.pos = 0;
@@ -1072,24 +1882,46 @@ impl Picker {
         Ok(())
     }
     pub fn show(&mut self, rx: &mut Option<Receiver<Update>>) -> Result<Option<Value>> {
-        terminal::enable_raw_mode()?;
-        let _restore = Restore;
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        )?;
-        let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        let (mut term, _restore) = enter_screen()?;
+        let mut windows = client::ToolWindows::default();
+        let mut returning = false;
+        if let Some(id) = self.initial_question.take() {
+            if desk::show(&mut term, desk::Report::Decision(id), self.demo, true)?
+                == desk::Exit::Sessions
+            {
+                self.home();
+            }
+            self.tools.request_refresh();
+            returning = true;
+        }
+        let mut queued_enter = false;
         let mut down = None;
         loop {
+            if self.poll_other() {
+                down = None;
+            }
+            if self.refresh_tools() {
+                down = None;
+            }
+            if !self.demo
+                && self.combined
+                && !native::active()
+                && !native::ready()
+                && (!self.side || self.stats_only)
+            {
+                let m = self
+                    .local_meter
+                    .get_or_insert_with(|| native::at(true, || monitor::Sampler::start(false)))
+                    .get();
+                self.monitors[1].push(m);
+            }
             if self.reconnect {
                 self.reconnect = false;
                 match client::direct() {
                     Ok((data, stream)) => {
                         *rx = Some(stream);
                         self.offline = false;
-                        self.metrics = [None; 4];
+                        self.monitors[usize::from(native::active())] = hosts::Monitor::default();
                         self.update(data);
                     }
                     Err(e) => {
@@ -1104,29 +1936,102 @@ impl Picker {
                             self.update(*data);
                             down = None
                         }
-                        Update::Meter(m) => self.metrics = m,
-                        Update::Offline => self.offline = true,
+                        Update::Meter(m) => self.monitors[usize::from(native::active())].push(m),
+                        Update::Offline => {
+                            self.offline = true;
+                            self.monitors[usize::from(native::active())].lost = true;
+                        }
                     }
                 }
             }
-            let rows = self.rows();
-            term.draw(|f| self.draw(f, &rows))?;
-            let timeout = if self.motion { 145 } else { 550 };
-            if !event::poll(Duration::from_millis(timeout))? {
+            // Keep polling both feeds while viewing a host.
+            if let Some(mut view) = self.activity.take() {
+                term.draw(|f| view.draw(f, self))?;
+                down = None;
+                let event = if event::poll(Duration::from_millis(500))? {
+                    visible_event(&term)?
+                } else {
+                    None
+                };
+                if event.as_ref().is_some_and(|e| view.sessions.requested(e)) {
+                    if !self.stats_only {
+                        if matches!(event, Some(Event::Key(_))) {
+                            self.home();
+                        }
+                        continue;
+                    }
+                    if !client::focus_picker() {
+                        drop(_restore);
+                        return client::resume_picker(self.demo).map(|_| None);
+                    }
+                    self.activity = Some(view);
+                } else if !view.close_or_handle(event, self.combined) {
+                    self.activity = Some(view);
+                } else if self.stats_only {
+                    return Ok(None);
+                }
                 continue;
             }
-            let Some(event) = visible_event(&term)? else {
-                down = None;
-                continue;
+            let rows = self.rows();
+            let mut resume = false;
+            if let Some((local, target, port)) = &self.previous
+                && (*local == native::active() || self.pending.is_none())
+            {
+                if let Some(tab) = self
+                    .catalog(*local)
+                    .tabs
+                    .iter()
+                    .find(|t| t.target == *target && t.port == *port)
+                    && let Some(index) = rows.iter().position(|r| *r == Row::Session(tab.key()))
+                {
+                    self.pos = index;
+                    resume = queued_enter;
+                }
+                self.previous = None;
+            }
+            if std::mem::take(&mut returning) {
+                transition(&mut term, |f| self.draw(f, &rows))?;
+            } else {
+                term.draw(|f| self.draw(f, &rows))?;
+            }
+            let timeout = if self.previous.is_some() {
+                16
+            } else if self.motion {
+                145
+            } else {
+                550
             };
+            let event = if resume {
+                Event::Key(event::KeyEvent::new(K::Enter, M::NONE))
+            } else {
+                if !event::poll(Duration::from_millis(timeout))? {
+                    continue;
+                }
+                let Some(e) = visible_event(&term)? else {
+                    down = None;
+                    continue;
+                };
+                e
+            };
+            if self.previous.is_some() {
+                // A fast Enter must never create a new session while a second
+                // host's initial list is still in flight.
+                match event {
+                    Event::Key(k) if k.code == K::Enter => {
+                        queued_enter = true;
+                        continue;
+                    }
+                    Event::Mouse(m) if m.kind == Mouse::Moved => continue,
+                    Event::Resize(..) => continue,
+                    _ => self.previous = None,
+                }
+            }
+            if !matches!(event, Event::Mouse(_)) {
+                self.hovered = None;
+            }
             let action = match event {
                 Event::Mouse(m) => {
-                    let hit = self
-                        .targets
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| r.contains((m.column, m.row).into()))
-                        .map(|p| p.1);
+                    let hit = self.hit(m.column, m.row);
                     match m.kind {
                         Mouse::ScrollUp => {
                             self.pos = self.pos.saturating_sub(1);
@@ -1157,9 +2062,7 @@ impl Picker {
                             }
                         }
                         Mouse::Moved => {
-                            if let Some(Action::At(i)) = hit {
-                                self.pos = i
-                            }
+                            self.hover(m.column, m.row);
                             None
                         }
                         _ => None,
@@ -1177,18 +2080,31 @@ impl Picker {
                         K::Esc => {
                             if !self.query.is_empty() {
                                 self.reset()
-                            } else if self.inbox || self.quick && !self.popup {
+                            } else if self.inbox && env::var_os("DEV_INBOX_WINDOW").is_some() {
+                                return Ok(None);
+                            } else if self.inbox {
                                 self.inbox = false;
-                                self.quick = self.popup;
                                 self.reset()
                             } else {
                                 return Ok(None);
                             }
                             None
                         }
+                        K::Left | K::Right
+                            if self.combined && matches!(rows.get(self.pos), Some(Row::New)) =>
+                        {
+                            Some(Action::NextHost)
+                        }
                         K::Right | K::Char('?') => Some(Action::Menu),
                         K::Tab => Some(Action::Cycle),
+                        _ if erase(&mut self.query, &k) => {
+                            self.pos = 0;
+                            self.start = 0;
+                            None
+                        }
                         K::Char(c) if ctrl => match c {
+                            'l' => Some(Action::Location),
+                            's' => Some(Action::Order),
                             'a' => Some(Action::Agents),
                             'o' => Some(Action::Inbox),
                             'p' => Some(Action::Parallel),
@@ -1196,12 +2112,8 @@ impl Picker {
                             'd' => Some(Action::Compare),
                             'r' => Some(Action::Refresh),
                             't' => Some(Action::Tabs),
-                            'k' => Some(Action::Quick),
+                            'k' | 'n' => Some(Action::Home),
                             'x' => Some(Action::Close),
-                            'u' => {
-                                self.reset();
-                                None
-                            }
                             _ => None,
                         },
                         K::Up => {
@@ -1232,11 +2144,6 @@ impl Picker {
                             self.pos += self.page;
                             None
                         }
-                        K::Backspace => {
-                            self.query.pop();
-                            self.pos = 0;
-                            None
-                        }
                         K::Char(c) if self.query.len() < 200 => {
                             self.query.push(c);
                             self.pos = 0;
@@ -1254,13 +2161,40 @@ impl Picker {
                 }
                 let row = rows.get(self.pos);
                 let was_enabled = self.tabs;
+                returning = matches!(a, Action::History)
+                    || matches!((a, row), (Action::At(_), Some(Row::Question(_))));
                 match self.action(&mut term, a, row) {
+                    Ok(_) if self.change_location => return Ok(None),
                     Ok(Some(data)) => return Ok(Some(data)),
                     Ok(None) if self.side && was_enabled && !self.tabs => return Ok(None),
+                    Err(e) if matches!(e.downcast_ref::<Cancel>(), Some(Cancel::Home)) => {
+                        self.home()
+                    }
                     Err(e) if !e.is::<Cancel>() => {
                         let _ = info(self, &mut term, "dev", &clean(&e.to_string()));
                     }
-                    _ => {}
+                    Ok(None) => {
+                        let Some(which) = self.open_tool.take() else {
+                            continue;
+                        };
+                        if env::var_os("TMUX").is_some() {
+                            if let Err(e) = windows.open(which, !self.side) {
+                                info(self, &mut term, "dev", &clean(&e.to_string()))?;
+                            } else if !self.side {
+                                // Reports focus this window on Ctrl-K. Leave the launcher ready.
+                                self.home();
+                            }
+                        } else {
+                            // One raw-mode lifetime and one diff buffer in both directions.
+                            if desk::show(&mut term, desk::Report::Drawdown, false, true)?
+                                == desk::Exit::Sessions
+                            {
+                                self.home();
+                            }
+                            returning = true;
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -1280,6 +2214,17 @@ fn visible_event(term: &Screen) -> Result<Option<Event>> {
         },
     )
 }
+type MenuItem = (Action, &'static str, &'static str);
+fn menu_action(p: &Picker, t: &mut Screen, title: &str, items: &[MenuItem]) -> Result<Action> {
+    ensure!(!items.is_empty(), "No actions available here.");
+    let options = items
+        .iter()
+        .map(|(_, label, key)| (format!("{label:<34}{key:>9}"), TEXT))
+        .collect::<Vec<_>>();
+    let index = choose(p, t, title, &options, 0)?;
+    Ok(items[index].0)
+}
+
 type OptionRow = (String, Color);
 fn options_for(labels: &[&str]) -> Vec<OptionRow> {
     labels.iter().map(|s| (s.to_string(), FG)).collect()
@@ -1312,7 +2257,7 @@ fn confirm(p: &Picker, t: &mut Screen, title: &str, body: &str) -> Result<()> {
     {
         Ok(())
     } else {
-        Err(Cancel.into())
+        Err(Cancel::Back.into())
     }
 }
 fn sheet(
@@ -1377,21 +2322,33 @@ fn sheet(
                 (r.width - w) / 2
             };
             let y = if anchored {
-                10.min(r.height - height - 4)
+                (if p.appearance.compact { 8 } else { 10 }).min(r.height - height - 4)
             } else {
                 (r.height - height - 4) / 2
             };
             paint(f, r, BG);
-            if !p.side && r.width >= 76 {
-                let mut behind = Picker::new(p.data.clone(), true, false, false);
+            if !p.side && r.width >= 76 && !p.data.agents.is_empty() {
+                let mut behind = Picker::new(p.data.clone(), true, false);
+                behind.data = p.data.clone();
+                behind.other = p.other.clone();
+                behind.names = p.names.clone();
+                behind.combined = p.combined;
+                behind.appearance = p.appearance;
+                behind.demo = p.demo;
                 behind.motion = false;
                 behind.inbox = p.inbox;
+                behind.tools.queue = p.tools.queue;
+                behind
+                    .tools
+                    .reading
+                    .questions
+                    .clone_from(&p.tools.reading.questions);
                 behind.start = p.start;
                 behind.chosen = p.chosen.clone();
+                behind.new_local = p.new_local;
                 behind.pos = p.pos;
-                behind.quick = p.quick;
                 behind.query = p.query.clone();
-                behind.metrics = p.metrics;
+                behind.monitors = p.monitors.clone();
                 behind.draw(f, &rows);
                 for c in f.buffer_mut().content.iter_mut() {
                     c.fg = Color::Rgb(53, 87, 96);
@@ -1421,7 +2378,7 @@ fn sheet(
                         line(f, x + 1, row, 1, "▎", *tint);
                     }
                     if title == "Choose an agent"
-                        && let Some(agent) = p.data.agents.get(i)
+                        && let Some(agent) = p.catalog(p.new_local).agents.get(i)
                     {
                         let badge = if agent.id == p.chosen { "●" } else { "○" };
                         line(f, x + 3, row, 1, badge, rgb(&agent.color));
@@ -1450,7 +2407,7 @@ fn sheet(
                 }
             }
             let footer = if edit.is_some() {
-                "Enter Continue   Ctrl-U Clear   Esc Back"
+                "Enter Save   Ctrl-W Word   Ctrl-U Clear   Esc Back"
             } else if options.is_empty() {
                 "↑↓ Scroll   Enter Continue   Esc Back"
             } else {
@@ -1465,13 +2422,20 @@ fn sheet(
         };
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
-                K::Esc => return Err(Cancel.into()),
+                K::Esc => return Err(Cancel::Back.into()),
+                K::Char('k' | 'n') if k.modifiers.contains(M::CONTROL) => {
+                    return Err(Cancel::Home.into());
+                }
                 K::Enter => return Ok((pos, val.trim().to_string())),
-                K::Char('c') if k.modifiers.contains(M::CONTROL) => return Err(Cancel.into()),
-                K::Char('u') if k.modifiers.contains(M::CONTROL) => val.clear(),
-                K::Char(c) if edit.is_some() && !c.is_control() && val.len() < 3200 => val.push(c),
-                K::Backspace => {
-                    val.pop();
+                K::Char('c') if k.modifiers.contains(M::CONTROL) => return Err(Cancel::Back.into()),
+                _ if edit.is_some() && erase(&mut val, &k) => {}
+                K::Char(c)
+                    if edit.is_some()
+                        && !k.modifiers.contains(M::CONTROL)
+                        && !c.is_control()
+                        && val.len() < 3200 =>
+                {
+                    val.push(c)
                 }
                 K::Up => delta = -1,
                 K::Down => delta = 1,
@@ -1533,6 +2497,7 @@ pub fn fixture() -> Snapshot {
         tasks: id != "shell",
     })
     .collect::<Vec<_>>();
+    let now = chrono::Local::now().timestamp() as u64;
     let tabs = [
         (1, "Polish the lunar map", "~/projects/orbit", "Working"),
         (
@@ -1557,6 +2522,8 @@ pub fn fixture() -> Snapshot {
         Tab {
             target: format!("${}:@{}", 12 + i, 24 + i),
             name: format!("demo-{i}:0"),
+            activity: now.saturating_sub([60, 720, 4800, 90200, 180000][i]),
+            pane: format!("%{i}"),
             task: name.into(),
             agent: c.id.clone(),
             program: c.name.clone(),
@@ -1581,8 +2548,44 @@ pub fn fixture() -> Snapshot {
 mod tests {
     use super::*;
     #[test]
+    fn editing_shortcuts_accept_legacy_and_extended_keys() {
+        for (key, mods, want) in [
+            (K::Backspace, M::NONE, "~/one/tw"),
+            (K::Backspace, M::ALT, "~/one/"),
+            (K::Backspace, M::CONTROL, "~/one/"),
+            (K::Char('h'), M::CONTROL, "~/one/"),
+            (K::Char('w'), M::CONTROL, "~/one/"),
+            (K::Char('u'), M::CONTROL, ""),
+            (K::Backspace, M::SUPER, ""),
+            (K::Backspace, M::META, ""),
+        ] {
+            let mut text = "~/one/two".to_owned();
+            assert!(erase(&mut text, &event::KeyEvent::new(key, mods)));
+            assert_eq!(text, want);
+        }
+    }
+    #[test]
+    fn switching_destination_keeps_first_row_and_agent_choices() {
+        let mut p = Picker::new(fixture(), true, false);
+        p.combined = true;
+        p.receive(true, fixture());
+        p.chosen = "pi".into();
+        p.flip_host();
+        assert!(p.new_local);
+        p.chosen = "shell".into();
+        p.flip_host();
+        assert!(!p.new_local);
+        assert_eq!(p.chosen, "pi");
+        p.flip_host();
+        assert_eq!(p.chosen, "shell");
+        assert_eq!(p.rows()[0], Row::New);
+        p.query = "laptop pi".into();
+        assert!(p.rows().contains(&Row::Agent("pi".into(), true)));
+        assert!(!p.rows().contains(&Row::Agent("pi".into(), false)));
+    }
+    #[test]
     fn renders_small_and_large_screens() {
-        let mut p = Picker::new(fixture(), true, false, false);
+        let mut p = Picker::new(fixture(), true, false);
         for (w, h) in [
             (12, 6),
             (20, 8),
@@ -1595,13 +2598,13 @@ mod tests {
             (200, 55),
         ] {
             let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-            for (quick, side, inbox) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (false, false, true),
+            for (search, side, inbox) in [
+                ("", false, false),
+                ("orb", false, false),
+                ("", true, false),
+                ("", false, true),
             ] {
-                p.quick = quick;
+                p.query = search.into();
                 p.side = side;
                 p.inbox = inbox;
                 let rows = p.rows();
@@ -1615,15 +2618,40 @@ mod tests {
         }
     }
     #[test]
+    fn peer_mail_is_visible_but_does_not_request_owner_attention() {
+        let mut data = fixture();
+        data.tabs[0].unread = 12;
+        let mut p = Picker::new(data, true, false);
+        assert_eq!(p.attention(), 3);
+        for width in [45, 86, 120] {
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, 26)).unwrap();
+            let rows = p.rows();
+            term.draw(|f| p.draw(f, &rows)).unwrap();
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains("✉ 12  Polish"), "{screen}");
+        }
+    }
+    #[test]
     fn search_and_inbox() {
-        let mut p = Picker::new(fixture(), true, false, false);
+        let mut p = Picker::new(fixture(), true, false);
         p.query = "orb".into();
         assert_eq!(p.rows().len(), 2);
         p.query = "claude".into();
-        assert!(p.rows().contains(&Row::Agent("claude".into())));
+        assert!(p.rows().contains(&Row::Agent("claude".into(), false)));
         p.reset();
         p.inbox = true;
-        assert_eq!(p.rows().len(), 2);
+        assert_eq!(p.rows().len(), 3);
+        assert_eq!(p.attention(), 3);
+        p.query = "Canvas".into();
+        assert_eq!(p.rows(), [Row::Question("demo".into())]);
+        p.query = "Approval".into();
+        assert!(matches!(p.rows().as_slice(), [Row::Session(_)]));
     }
     #[test]
     fn fixed_metrics() {
@@ -1631,16 +2659,10 @@ mod tests {
         for n in sizes {
             assert_eq!(rate(Some(n)).len(), 9);
         }
-        assert_eq!(
-            stats([Some(8), Some(77), None, None], 52).chars().count(),
-            stats([Some(10000), Some(100), Some(99999), Some(6000)], 52)
-                .chars()
-                .count()
-        );
     }
     #[test]
     fn selection_survives_refresh() {
-        let mut p = Picker::new(fixture(), true, false, false);
+        let mut p = Picker::new(fixture(), true, false);
         p.pos = 3;
         let selected = p.rows()[3].clone();
         let mut next = fixture();
@@ -1652,7 +2674,7 @@ mod tests {
 
     #[test]
     fn old_feed_cannot_undo_a_close() {
-        let mut p = Picker::new(fixture(), true, false, false);
+        let mut p = Picker::new(fixture(), true, false);
         let mut v = fixture();
         v.tabs.pop();
         v.stamp = 5;
@@ -1661,12 +2683,212 @@ mod tests {
         assert_eq!(p.data.tabs.len(), 4);
     }
     #[test]
+    fn overlapping_ids_are_isolated_by_host() {
+        let mut p = Picker::new(fixture(), true, false);
+        let mut other = fixture();
+        other.tabs.truncate(1);
+        other.tabs[0].task = "Local only".into();
+        p.receive(true, other);
+        let keys = p.rows();
+        assert_eq!(keys.len(), 7);
+        assert_ne!(keys[1], keys[6]);
+        p.query = "laptop".into();
+        assert_eq!(p.rows().len(), 1);
+        assert_eq!(p.tab(&p.other.tabs[0].key()).task, "Local only");
+        p.receive(
+            true,
+            Snapshot {
+                stamp: u64::MAX,
+                ..Snapshot::default()
+            },
+        );
+        assert_eq!(p.data.tabs.len(), 5);
+        assert!(p.other.tabs.is_empty());
+    }
+    #[test]
+    fn sortable_headers_preserve_the_selected_session() {
+        let mut p = Picker::new(fixture(), true, false);
+        p.pos = 2;
+        let current = p.rows()[2].clone();
+        let orig = p.rows();
+        for col in [
+            Column::Session,
+            Column::Agent,
+            Column::Project,
+            Column::Host,
+            Column::Status,
+        ] {
+            p.order_by(col).unwrap();
+            assert!(p.appearance.order == col && !p.appearance.reverse);
+            let rows = p.rows();
+            assert_eq!(rows[0], Row::New);
+            assert_eq!(rows[p.pos], current);
+            let keys = rows
+                .iter()
+                .filter_map(|r| {
+                    if let Row::Session(id) = r {
+                        Some(col.key(p.tab(id)))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert!(keys.is_sorted());
+            p.order_by(col).unwrap();
+            assert!(p.appearance.order == col && p.appearance.reverse);
+            p.update(fixture());
+            assert_eq!(p.rows()[p.pos], current);
+            let descending = p.rows().into_iter().filter_map(|row| match row {
+                Row::Session(id) => Some(col.key(p.tab(&id))),
+                _ => None,
+            });
+            assert!(descending.eq(keys.into_iter().rev()));
+
+            p.order_by(col).unwrap();
+            assert!(p.appearance.order == Column::Original && !p.appearance.reverse);
+            assert_eq!(p.rows(), orig);
+            assert_eq!(p.rows()[p.pos], current);
+        }
+    }
+    #[test]
+    fn visit_order_ignores_activity_and_keeps_missing_times_last() {
+        let mut p = Picker::new(fixture(), true, false);
+        for t in &mut p.data.tabs {
+            t.visited = 0;
+        }
+        p.data.tabs[1].visited = 12000001;
+        p.data.tabs[0].visited = 12000000;
+        let last = Row::Session(p.data.tabs[1].key());
+        p.order_by(Column::Visited).unwrap();
+        assert_eq!(p.rows()[1], last);
+        p.data.tabs[0].activity = u64::MAX;
+        assert_eq!(p.rows()[1], last);
+        p.order_by(Column::Visited).unwrap();
+        assert_eq!(p.rows()[2], last);
+        p.order_by(Column::Visited).unwrap();
+        assert!(p.appearance.order == Column::Original);
+    }
+    #[test]
+    fn activity_order_crosses_hosts_and_preserves_selection() {
+        let mut p = Picker::new(fixture(), true, false);
+        let mut other = fixture();
+        other.tabs.truncate(1);
+        other.tabs[0].activity = p.data.tabs[0].activity + 30;
+        p.data.tabs[1].activity = 0;
+        let missing = Row::Session(p.data.tabs[1].key());
+        p.receive(true, other);
+        let orig = p.rows();
+        p.pos = 2;
+        p.order_by(Column::Activity).unwrap();
+        assert_eq!(p.rows()[0], Row::New);
+        assert_eq!(p.rows()[1], Row::Session(p.other.tabs[0].key()));
+        assert_eq!(p.rows().last(), Some(&missing));
+        assert_eq!(p.rows()[p.pos], orig[2]);
+        let mut next = p.data.clone();
+        next.tabs[1].activity = p.other.tabs[0].activity + 1;
+        p.update(next);
+        assert_eq!(p.pos, 1);
+        p.order_by(Column::Activity).unwrap();
+        assert_eq!(p.rows().last(), Some(&missing));
+        p.order_by(Column::Activity).unwrap();
+        assert_eq!(p.rows(), orig);
+    }
+    #[test]
+    fn changing_sort_column_starts_ascending() {
+        let mut p = Picker::new(fixture(), true, false);
+        let orig = p.rows();
+        p.order_by(Column::Session).unwrap();
+        p.order_by(Column::Session).unwrap();
+        p.order_by(Column::Status).unwrap();
+        assert!(p.appearance.order == Column::Status && !p.appearance.reverse);
+        p.order_by(Column::Original).unwrap();
+        assert_eq!(p.rows(), orig);
+    }
+    #[test]
+    fn compact_rows_are_contiguous_and_striped() {
+        let mut p = Picker::new(fixture(), true, false);
+        p.appearance = Appearance {
+            compact: true,
+            stripes: true,
+            ..Appearance::default()
+        };
+        for (w, h) in [(110, 31), (80, 24), (29, 14), (20, 8)] {
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let rows = p.rows();
+            term.draw(|f| p.draw(f, &rows)).unwrap();
+            let rect = |i| p.targets.iter().find(|r| r.1 == Action::At(i)).unwrap().0;
+            let first = rect(0);
+            if w >= 58 && h >= 18 {
+                let buf = term.backend().buffer();
+                assert_eq!(buf[(first.x + 6, first.y - 2)].symbol(), "S");
+                assert!((first.x..first.right()).all(|x| buf[(x, first.y - 1)].symbol() == " "));
+            }
+            assert_eq!(first.height, 1);
+            assert_eq!(first.bottom(), rect(1).y);
+            for (i, color) in [(0, ACTIVE), (1, STRIPE), (2, BG)] {
+                let r = rect(i);
+                assert_eq!(term.backend().buffer()[(r.x + 1, r.y)].bg, color);
+            }
+            p.pos = 1;
+            p.hover(first.x, first.y);
+            assert_eq!(p.pos, 0);
+        }
+    }
+    #[test]
+    fn top_row_hover_includes_dropdown_and_gaps() {
+        for (w, h) in [(110, 31), (80, 24), (53, 22), (29, 12)] {
+            let mut p = Picker::new(fixture(), true, false);
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let rows = p.rows();
+            term.draw(|f| p.draw(f, &rows)).unwrap();
+            let rect = |action| p.targets.iter().find(|r| r.1 == action).unwrap().0;
+            let top = rect(Action::At(0));
+            let second = rect(Action::At(1));
+            assert_eq!(top.bottom(), second.y);
+            for x in top.x..top.right() {
+                for y in top.y..top.bottom() {
+                    p.pos = 1;
+                    p.hover(x, y);
+                    assert_eq!(p.pos, 0);
+                    assert!(matches!(p.hit(x, y), Some(Action::At(0) | Action::Agents)));
+                }
+            }
+            for (r, a) in p.targets.clone() {
+                if matches!(a, Action::Menu | Action::Inbox | Action::Agents) {
+                    p.hover(r.x, r.y);
+                    assert!(p.hovered == Some(a));
+                }
+            }
+        }
+    }
+    #[test]
+    fn workflows_match_the_selected_host_and_session() {
+        let mut p = Picker::new(fixture(), true, false);
+        let mut tab = p.data.tabs[0].clone();
+        let owner = native::active();
+        let actions = |p: &Picker, owner, t: Option<&Tab>| {
+            p.workflows(owner, t)
+                .into_iter()
+                .map(|i| i.0)
+                .collect::<Vec<_>>()
+        };
+        assert!(actions(&p, owner, None) == [Action::Parallel]);
+        assert!(actions(&p, owner, Some(&tab)) == [Action::Parallel, Action::Handoff]);
+        tab.tree = "demo".into();
+        assert!(
+            actions(&p, owner, Some(&tab)) == [Action::Parallel, Action::Compare, Action::Handoff]
+        );
+        p.data.agents.clear();
+        assert!(actions(&p, owner, None).is_empty());
+        assert!(actions(&p, owner, Some(&tab)) == [Action::Compare]);
+    }
+    #[test]
     fn home_is_quiet_and_rows_are_stable() {
         for w in [49, 53, 58, 80, 110] {
-            let mut p = Picker::new(fixture(), true, false, false);
+            let mut p = Picker::new(fixture(), true, false);
             let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, 31)).unwrap();
-            for quick in [false, true] {
-                p.quick = quick;
+            for search in ["", "orb"] {
+                p.query = search.into();
                 let rows = p.rows();
                 term.draw(|f| p.draw(f, &rows)).unwrap();
                 let rendered = term

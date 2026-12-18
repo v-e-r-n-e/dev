@@ -1,6 +1,10 @@
+mod monitor;
+use monitor::Meter;
 mod client;
 mod feed;
 mod hub;
+mod native;
+mod peers;
 mod projects;
 mod ui;
 
@@ -23,10 +27,19 @@ fn home() -> PathBuf {
     PathBuf::from(env::var_os("HOME").expect("HOME is required"))
 }
 fn config() -> PathBuf {
-    home().join(".config/dev")
+    if native::active() {
+        native::root().join("local")
+    } else {
+        native::root()
+    }
 }
 fn state() -> PathBuf {
-    home().join(".local/state/dev")
+    let root = home().join(".local/state/dev");
+    if native::active() {
+        root.join("local")
+    } else {
+        root
+    }
 }
 fn mkdir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
@@ -101,6 +114,10 @@ fn valid_target(t: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
 struct Tab {
+    #[serde(skip)]
+    local: bool,
+    #[serde(skip)]
+    host: String,
     target: String,
     port: u16,
     name: String,
@@ -110,6 +127,7 @@ struct Tab {
     app: String,
     agent: String,
     program: String,
+    unread: usize,
     color: String,
     state: String,
     attached: bool,
@@ -120,6 +138,12 @@ struct Tab {
     base: String,
     activity: u64,
     #[serde(skip)]
+    visited: u64,
+    #[serde(skip)]
+    is_spare: bool,
+    #[serde(skip)]
+    start_dir: String,
+    #[serde(skip)]
     title: String,
     #[serde(skip)]
     last: String,
@@ -129,15 +153,23 @@ struct Tab {
     ever: bool,
     #[serde(skip)]
     pid: u32,
-    #[serde(skip)]
+    #[serde(default)]
     created: u64,
 }
 impl Tab {
+    fn key(&self) -> String {
+        if self.local {
+            format!("local/{}", self.target)
+        } else {
+            self.target.clone()
+        }
+    }
+
     fn session(&self) -> &str {
         self.name.split(':').next().unwrap_or("")
     }
     fn spare(&self) -> bool {
-        self.session() == "dev-ready" || self.session().starts_with("dev-ready-")
+        self.is_spare
     }
     fn number(&self) -> String {
         let n = self
@@ -172,6 +204,7 @@ struct Card {
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
 struct Snapshot {
+    monitor: bool,
     stamp: u64,
     tabs: Vec<Tab>,
     agents: Vec<Card>,
@@ -180,23 +213,91 @@ struct Snapshot {
 }
 
 fn main() -> Result<()> {
-    let args = env::args().collect::<Vec<_>>();
-    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    let mut args = env::args().collect::<Vec<_>>();
+    // Agent operations must stay on the caller's own tmux server. Do not
+    // consult picker preferences, start a service or forward these over SSH.
+    if args.get(1).is_some_and(|arg| arg == "agents") {
+        return peers::run(&args[2..]);
+    }
     if args[0].ends_with("dev-session") {
         return hub::main(&args[1..]);
     }
+    args.remove(0);
+    if args.first().is_some_and(|a| a == "--local-server") {
+        native::enable();
+        ensure!(
+            !native::service(),
+            "Local sessions use the installed Dev service."
+        );
+        ensure!(native::ready(), "Run dev --local to finish setup.");
+        return hub::main(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "server") {
+        return hub::main(&args[1..]);
+    }
+    let requested = match args.first().map(String::as_str) {
+        Some("--local") => Some(true),
+        Some("--remote") => Some(false),
+        _ => None,
+    };
+    if requested.is_some() {
+        args.remove(0);
+    }
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    if cmd == "questions" {
+        match &args[1..] {
+            [] => {}
+            [flag] if flag == "--demo" => return client::run("--demo-inbox"),
+            [id] if ui::valid_question_id(id) && id.len() <= 91 && !id.starts_with('-') => {}
+            _ => bail!("Use dev questions [ID | --demo]"),
+        }
+    }
+    if cmd == "drawdown" {
+        return ui::run_drawdown(&args[1..]);
+    }
+    if cmd == "stats" && args.get(1).is_some_and(|s| s == "--demo") {
+        return client::run("--demo-stats");
+    }
+    if cmd == "--tour" {
+        return ui::tour();
+    }
+    let interactive = matches!(cmd, "" | "--switch" | "--sidebar" | "--setup");
+    if cmd == "--demo" || cmd == "--demo-tabs" {
+        return client::run(cmd);
+    }
+    let local = if interactive {
+        match ui::onboarding(requested, cmd == "--setup")? {
+            Some(ui::Place::Local) => true,
+            Some(ui::Place::Remote) => false,
+            Some(ui::Place::Demo) => return client::run("--demo"),
+            None => return Ok(()),
+        }
+    } else {
+        requested.unwrap_or_else(native::default_local)
+    };
+    if local {
+        native::enable();
+    }
     match cmd {
+        "questions" => client::inbox(args.get(1).cloned()),
+        "stats" => match args.get(1).map(String::as_str) {
+            Some("local") => client::run("stats-local"),
+            Some("remote") if native::remote() => client::run("stats-remote"),
+            None => client::run("stats"),
+            _ => bail!("Use dev stats [local | remote | --demo]"),
+        },
         "--feed" => feed::serve(),
-        "server" => hub::main(&args[2..]),
-        "--paste" => client::paste(args.get(2).context("Missing pane")?),
+        "--paste" => client::paste(args.get(1).context("Missing pane")?),
         "--join" => client::join(
-            args.get(2).context("Missing target")?,
-            args.get(3).context("Missing port")?.parse()?,
+            args.get(1).context("Missing target")?,
+            args.get(2).context("Missing port")?.parse()?,
         ),
-        "" | "--switch" | "--sidebar" | "--demo" | "--demo-tabs" => client::run(cmd),
+        "--setup" => client::run(""),
+        "" if requested.is_some() => client::run("--single"),
+        "" | "--switch" | "--sidebar" => client::run(cmd),
         _ => {
             println!(
-                "dev  [--demo | --switch | --sidebar]\nConfigure ~/.config/dev/host or DEV_HOST. Run dev server ensure on the Linux host."
+                "dev [--local | --remote] [--setup | --switch | --sidebar]\ndev --tour | dev --demo\ndev agents --help    Find and message agents in this Dev workspace\nRun dev for setup. Local mode uses tmux directly. Remote mode uses your configured SSH destination."
             );
             Ok(())
         }

@@ -16,19 +16,25 @@ if [ "$mode" = host ]; then
     command -v tmux >/dev/null
     command -v systemctl >/dev/null
 fi
-cargo build --release --locked
+target=${CARGO_TARGET_DIR:-target}
+cargo build --release --locked --target-dir "$target"
 mkdir -p "$cfg" "$lib" "$bin"
 if [ "$mode" = client ]; then
     install -m 600 dev-shortcuts.conf "$lib/dev-shortcuts.conf"
-    install -m 755 target/release/dev "$bin/.dev-$$"
+    install -m 755 "$target/release/dev" "$bin/.dev-$$"
     mv -f "$bin/.dev-$$" "$bin/dev"
-    echo 'Installed dev. Configure ~/.config/dev/host or DEV_HOST.'
+    echo 'Installed Dev. Run dev to choose a local workspace or connect over SSH.'
     exit
 fi
 mkdir -p "$unit"
 if [ ! -f "$cfg/workspace" ]; then
-    mkdir -p "$HOME/wiki"
-    printf '%s\n' '~/wiki' >"$cfg/workspace"
+    # Older helpers use ~/wiki when the workspace file is absent.
+    folder=projects
+    if [ -x "$lib/dev-session" ] && [ -d "$HOME/wiki" ]; then
+        folder=wiki
+    fi
+    mkdir -p "$HOME/$folder"
+    printf '~/%s\n' "$folder" >"$cfg/workspace"
 fi
 if [ ! -f "$cfg/agents.toml" ]; then
     install -m 600 agents.toml "$cfg/agents.toml"
@@ -36,7 +42,7 @@ fi
 if [ ! -f "$cfg/tmux.conf" ]; then
     install -m 600 tmux.conf "$cfg/tmux.conf"
 fi
-install -m 755 target/release/dev "$lib/.dev-session-$$"
+install -m 755 "$target/release/dev" "$lib/.dev-session-$$"
 mv -f "$lib/.dev-session-$$" "$lib/dev-session"
 install -m 600 dev.service dev-ready.service dev-ready.timer "$unit/"
 systemctl --user daemon-reload

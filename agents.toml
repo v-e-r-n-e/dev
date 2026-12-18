@@ -1,5 +1,6 @@
 # Installed privately as ~/.config/dev/agents.toml on the host.
-# Arguments are literal. Only trusted programs should run automatically.
+# Arguments are literal. Set warm = 1 only for trusted programs you want
+# running before you open a terminal. Existing private profiles are preserved.
 [pool]
 memory_mib = 4096
 reserve_mib = 4096
@@ -8,7 +9,7 @@ reserve_mib = 4096
 name = "Codex"
 command = ["codex"]
 color = "74D4BE"
-warm = 1
+warm = 0
 prompt = ["--"]
 ready = ["›"]
 images = true
@@ -17,7 +18,7 @@ images = true
 name = "Claude Code"
 command = ["claude"]
 color = "EDAA81"
-warm = 1
+warm = 0
 prompt = ["--"]
 ready = ["❯", "? for shortcuts"]
 images = true
@@ -26,23 +27,25 @@ images = true
 name = "Antigravity"
 command = ["agy"]
 color = "94BFFF"
-warm = 1
+warm = 0
 prompt = ["--prompt-interactive"]
 ready = ["ask anything", "type your message", "for shortcuts", "❯", "›"]
+images = true
 
 [agents.opencode]
 name = "OpenCode"
 command = ["opencode"]
 color = "CEA7FF"
-warm = 1
+warm = 0
 prompt = ["--prompt"]
 ready = ["ask anything", "ctrl+p commands"]
+images = true
 
 [agents.pi]
 name = "Pi"
 command = ["pi"]
 color = "F2C66E"
-warm = 1
+warm = 0
 prompt = ["--"]
 ready = ["for help", "ctrl+", "thinking:", "esc to interrupt", "tokens", "π "]
 images = true
@@ -51,4 +54,5 @@ images = true
 name = "Shell"
 command = ["bash", "-il"]
 color = "9CC2CD"
-warm = 1
+warm = 0
+images = true

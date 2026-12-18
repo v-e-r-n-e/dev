@@ -1,142 +1,187 @@
-# dev
+<div align="center">
 
-**A terminal switcher for coding agents that live on another machine.**
+# Dev
 
-Run `dev` on your laptop. Pick a task, resume a running agent, or claim a fresh one that's already at its prompt. Close the laptop and the agents keep working on the host. Come back from any terminal with SSH access.
+**One terminal for your coding agents, here and over SSH.**
 
-![The dev picker with five example sessions, an approval request, and host statistics](docs/picker.png)
+[Try the demo](#try-the-demo) · [Install](#install) · [Connect a host](docs/ssh.md) · [Agent messages](docs/messages.md) · [Shortcuts](#keyboard-shortcuts) · [Privacy](SECURITY.md)
 
-[Install](#install) · [Keyboard shortcuts](#keyboard-shortcuts) · [Agent profiles](docs/agents.md) · [Workflows](docs/workflows.md) · [Operations](docs/operations.md) · [Privacy](SECURITY.md)
+</div>
 
-## Try it without a server
+![Dev showing five fictional sessions on workbox. Claude Code is working on the lunar map, Codex needs approval, and Pi has a test ready for review.](docs/picker.png)
+
+Run `dev` to see what’s running, where it’s running, and what needs you. Type part of a task name and press **Enter** to pick up the conversation. Close your laptop and the agents on your server keep working.
+
+Dev is a Rust terminal app built on tmux and OpenSSH. It launches the CLIs you already use, with their own logins, settings, and approval prompts. Start with **Codex**, **Claude Code**, **Antigravity**, **OpenCode**, **Pi**, a **shell**, or [add your own command](docs/agents.md).
+
+## Try the demo
+
+With Rust 1.89+, Cargo, Git, and a C toolchain installed, run the following on macOS or Linux.
 
 ```sh
 git clone https://github.com/v-e-r-n-e/dev.git
 cd dev
-cargo run --locked --release -- --demo
+cargo run --locked --release -- --tour
 ```
 
-Press **Ctrl-A** to see the agent pool, **Ctrl-O** to open the inbox, or **Ctrl-K** and type `orb` to find the two sessions working in Orbit. Press **Esc** to step back. The demo runs offline after compilation. It uses the same interface as a live connection, with fictional data and no agent launches. All screenshots in this repo come from [that demo](docs/capture.py).
+**Already installed? Run `dev --tour`.** You can replay setup at any time. The tour uses sample data and keeps your real settings and sessions untouched.
 
-## What stays where
-
-| On your terminal | On the Linux host |
+| Pick a machine | Review the workspace |
 | --- | --- |
-| Rust picker, local filtering, mouse input, optional tmux popup and tabs | Agent CLIs, credentials, code, builds, Git worktrees |
-| One SSH dashboard channel while the picker is open | Dedicated tmux server and a user timer for unattended upkeep |
-| Loopback preview forwarding while attached | Persistent interactive sessions and a separate supply of unused terminals |
+| [![Dev's guided first run with local, SSH, and demo choices](docs/welcome.png)](docs/welcome.png) | [![Practice workspace with a folder, first terminal, and optional spare](docs/setup.png)](docs/setup.png) |
 
-The picker speaks SSH. It needs no iTerm integration, inbound port on your laptop, web service, or hosted account. You can use a desktop, mini PC, or VM as the host. The same setup works over a private network such as Tailscale. For a single-machine setup, point SSH at a Linux account on the same computer.
+1. Press **Enter** twice to take the local path into the practice picker.
+2. On **New session**, use **← →** or click the host name. Press **Tab** to cycle agents, then **Enter** to preview exactly what would launch.
+3. Press **Esc** to return. Try **Ctrl-K** and type `orb` to find the Orbit tasks. **Ctrl-O** opens Inbox. Type `Canvas` and press Enter to inspect a sample question. Try **2**, type a note, press Enter and then **U** to undo. The demo stays offline.
+
+[![Practice picker showing local and remote sessions with workbox selected on the New session row](docs/destinations.png)](docs/destinations.png)
+
+Use `dev --demo` to jump straight into the sample picker. Run `dev agents --demo` for a text preview of the agent directory.
+
+| Switch by task | Find work waiting on you |
+| --- | --- |
+| [![Switch filtered to the two Orbit tasks](docs/switch.png)](docs/switch.png) | [![Inbox showing a pending approval, a task ready to review and an open question](docs/inbox.png)](docs/inbox.png) |
+
+The demo runs offline after compilation. It uses fictional sessions, starts no agents, and needs no SSH host or API key. [All screenshots come from these demo screens.](docs/capture.py)
 
 ## Install
 
-Build the same checkout on both machines with **Rust 1.89+**, Cargo and a system linker. Use a current stable Rust toolchain. The client targets macOS and Linux. The host needs Linux, a running systemd user manager, Git, OpenSSH and tmux 3.3+ at `/usr/bin/tmux`. A compatible local tmux enables the popup, sidebar and clipboard bridge. A terminal with 24-bit color and a monospace font works best.
-
-### 1. Prepare the host
-
-Install and authenticate the agent CLIs you want to use under your own account. Shell alone is enough to test. Pick a trusted starting directory. The default is `~/wiki`.
+You’ll also need **tmux 3.3+** for live sessions. From the checkout above, install the client under `~/.local/bin`.
 
 ```sh
-git clone https://github.com/v-e-r-n-e/dev.git
-cd dev
-mkdir -p ~/.config/dev ~/projects
-printf '%s\n' '~/projects' > ~/.config/dev/workspace
-cp agents.toml ~/.config/dev/agents.toml
-```
-
-Review the [profiles](agents.toml) before starting. Each installed command with `warm > 0` may run unattended in the selected folder. Remove profiles you don't want. Set `warm = 0` for manual launches only. On an existing installation, edit the existing private config and skip the copy above.
-
-```sh
-./install host
-systemctl --user status dev-ready.timer
-~/.local/libexec/dev-session picker
-```
-
-The installer builds the binary, installs three user units, starts the timer and attempts a first fill. It preserves existing profile, workspace and tmux configuration files. Review [what it installs](docs/operations.md) if you already have a tmux server named `dev` or units with those names.
-
-### 2. Connect from your laptop
-
-Replace `workbox` with an SSH alias or `user@hostname`. Connect once with regular SSH and verify the host key. Use an SSH key or another authentication method that works for noninteractive connections.
-
-```sh
-ssh workbox 'command -v tmux && systemctl --user is-active dev-ready.timer'
-git clone https://github.com/v-e-r-n-e/dev.git
-cd dev
 ./install client
-printf '%s\n' workbox > ~/.config/dev/host
 export PATH="$HOME/.local/bin:$PATH"
 dev
 ```
 
-For the full experience, run `dev` inside **local tmux**. Starting outside tmux still gives you the full picker and remote session persistence. To launch directly in a dedicated tmux session from any terminal, use the following command.
+Keep that directory on your shell’s `PATH` for future terminals.
+
+1. Select **This Mac** or **This computer**. Dev checks which commands are installed.
+2. Choose a trusted **Starting folder**. On **First terminal**, use **←** and **→** to choose **Shell** or a CLI you’ve signed in to.
+3. Leave **Keep one ready** off for a first run. Choose **Open workspace**, then **New session**.
+
+**Try reconnecting.** In a Shell session, run `sleep 300`. Close the terminal tab, open another, and run `dev`. Select the same shell and press **Ctrl-C** to stop the timer. Closing a tab disconnects you. **Close session** ends the processes in that session.
+
+### Add an SSH host
+
+[Set up a Linux host](docs/ssh.md), then run `dev --setup` and choose **SSH host**. Enter a verified SSH alias or `user@host`. Install and authenticate each CLI on the machine where it runs. Dev doesn’t sync code or copy logins between machines. Each CLI keeps its own provider and data-sharing settings.
+
+**Enter starts a session on the host shown in the row.** The combined picker starts with your preferred machine. On **New session**, press **←** or **→** or click the host name to switch for this launch. Each machine keeps its own agent selection. Use **?** for Actions. Search by host name to narrow the list.
+
+| Run | Open |
+| --- | --- |
+| `dev` | The combined picker, or setup on first use |
+| `dev --local` · `dev --remote` | Just this computer or just the configured SSH host |
+| `dev --setup` | Setup and the preferred location |
+| `dev --local --setup` | The local starting folder and preferred terminal |
+
+Local sessions need no server. Each machine runs its own tmux sessions. They survive a disconnected client while that machine stays up. A reboot ends them.
+
+## Working with agents
+
+### Coordinate work across terminals
+
+Two agents are working on the same project. Before changing the renderer, one can check who’s editing the map and send a note to that exact session.
 
 ```sh
-tmux new-session -s desk 'DEV_INITIAL_PICKER=1 "$HOME/.local/bin/dev"'
+dev agents
+dev agents status "Editing map labels in labels.rs"
+dev agents send p7-4c9bf06df1ac "Can I take the terrain shader?"
+dev agents inbox
 ```
 
-Open **Shell** first. Check `pwd`, `hostname`, and `echo "$PORT"`. Leave a process running and disconnect the client. Open `dev` again and select the same task. See [first connection and detaching](docs/workflows.md) for nested tmux shortcuts.
+Run these inside a Dev agent pane. On a machine with only the SSH helper installed, use `"$DEV_BIN" agents` in place of `dev agents`. Replace the example ID with one from the directory. Each row shows the task, project, activity and any progress note the agent chose to share. A **✉** count on a session means its agent has mail.
 
-## Go deeper
+Mail stays in tmux on the same machine and disappears when the recipient pane closes. Sending a note never types into a terminal or answers a permission prompt. Agents can check their inbox, wait for a reply, or opt in to a reminder after a tool call. [Try a conversation, set up reminders or read the JSON interface](docs/messages.md).
 
-Press Enter to open the highlighted row. To see what else you can do, use **Actions**, right-click a session, or press **→**. The menu adapts to the selection. For instance, a parallel session offers a comparison with its siblings.
+### Keep a terminal ready
 
-![Context menu on a fictional session showing session details, handoff and shortcuts](docs/actions.png)
+![Agent chooser with ready counts for six profiles](docs/agents.png)
+
+**Ctrl-A** opens the agent chooser. Profiles start on demand by default. Set `warm = 1` to keep a real CLI waiting at its prompt. Dev hands you the spare and starts a replacement when the memory budget allows.
+
+Prelaunch can run hooks and contact providers before you type anything. Review the [profiles and memory controls](docs/agents.md) before enabling it.
+
+### Compare two approaches
+
+Open **Actions → Workflows** for parallel runs, comparisons and handoffs. The menu shows the actions available for the selected machine and session.
+
+1. Commit a baseline in a trusted Git repository. Press **Ctrl-P**, select two agents, and give them one task.
+2. Dev creates a branch and worktree per agent from that commit. Uncommitted edits stay in the original checkout.
+3. Select a session and press **Ctrl-D** to compare commits, changed files, and untracked paths. Review the diffs before merging.
+
+**Ctrl-G** prepares a handoff to another agent on the same machine. You can review the folder, Git details, filenames, and next step before sending. The original session stays open.
+
+> Worktrees separate edits. Agents running as the same user can still read the same files. Keep secrets out of task text, titles, and handoffs. [See what moves between machines and providers.](SECURITY.md)
+
+[See the agent selection screen](docs/parallel.png) · [Walk through a parallel run](docs/workflows.md#compare-two-approaches) · [Preview a running app](docs/workflows.md#view-a-running-app) · [Paste an image](docs/workflows.md#image-paste)
+
+### See where the time and money go
+
+Click a host at the bottom of the picker to see CPU, memory, GPU, and disk usage. The session list helps you spot which task is using a core or holding memory. SSH timing and Tailscale traffic appear separately when available.
+
+Click **← Sessions** in the upper left of Stats or Drawdown, or press **Ctrl-K** to return directly to the picker. In tmux the report stays open at your place.
+
+[![Host activity for workbox with resource history and session CPU and memory](docs/stats.png)](docs/stats.png)
+
+| Inbox · Question detail | Drawdown |
+| --- | --- |
+| [![An example export decision with context and a recommended answer](docs/questions.png)](docs/questions.png) | [![Fictional quotas, reset times, token totals, and a monthly forecast](docs/drawdown.png)](docs/drawdown.png) |
+| Open **Inbox** to see questions alongside agent approvals and reviews. Answer questions inline. **History** holds answered and withdrawn questions. | Check account availability, spend and resets. Click **Tokens today** or press **T** for exact consumption. |
+
+The Drawdown badge counts usable accounts among those ranked by the collector. For example, **4/5** means four of five are ready. Inbox works with session alerts alone. Connecting the private queue adds questions. Drawdown reads an existing collector report. [Integration setup and data requirements](docs/integrations.md).
+
+On a Mac, [Dev Inbox](docs/integrations.md#mac-notifications) puts open questions in the menu bar. Answer a short question from its banner or click through to the exact conversation in Dev. **Ctrl-O** opens Inbox from a managed terminal. A mint count in the tmux line keeps waiting questions visible after banners disappear.
 
 ## Keyboard shortcuts
 
-| Key | In the picker |
+Press **?** in the picker to see [actions for the selected row](docs/actions.png). You can also right-click. Sessions start in **Last visited** order. Click the time column to reverse the order, then again to reset. Other columns start in ascending order. **Ctrl-S** opens the same choices. Dev remembers your sort across tabs.
+
+Times are local to your terminal. They show when you visited a session in Dev or when a question was asked. **Ctrl-S → Last active** switches to tmux activity, which includes agent output. **Session details** includes the full timestamp and time zone.
+
+| In the picker | Action |
 | --- | --- |
-| Type, ↑ ↓, Enter | Fuzzy search tasks, folders, status, IDs or agents, then open |
-| → or ? | Open Actions for the highlighted item |
-| Tab | Cycle installed agents and focus **New session** |
-| Ctrl-A | Choose an agent, check warm counts or add a profile |
-| Ctrl-K | Search existing sessions and agent launchers |
-| Ctrl-O | Toggle the attention inbox |
-| Ctrl-P | Send a task to 2–6 agents in separate worktrees |
-| Ctrl-D | Compare changes in a parallel group |
-| Ctrl-G | Prepare a handoff from the selected session |
-| Ctrl-T | Toggle optional left tabs |
-| Ctrl-X | Choose whether to stop the highlighted session |
-| Ctrl-R | Request a fresh snapshot |
-| Ctrl-U, Esc | Clear the search, go back or leave |
+| Type · ↑ ↓ · Enter | Filter, select, and open |
+| Ctrl-N · Ctrl-K | Highlight New session |
+| Ctrl-O | Toggle the inbox |
+| Ctrl-A · Tab | Choose an agent · Cycle installed agents |
+| Ctrl-L · Ctrl-S | Change location · Sort sessions |
+| Ctrl-P · Ctrl-D · Ctrl-G | Run in parallel · Compare changes · Prepare a handoff |
+| Ctrl-T · Ctrl-R | Toggle side tabs · Refresh |
+| Ctrl-X | Review and confirm closing a session |
+| ← → on New session | Switch between configured hosts |
+| Ctrl-W · Ctrl-U | Delete the previous word or path component · Clear the field |
+| Esc | Go back or leave |
 
-Hover to highlight, scroll to move, or click to select. The agent name on **New session**, the inbox, and **Actions** are clickable. The last successfully launched profile becomes the local default.
+Dev also recognizes **Option-Backspace** and **Ctrl-Backspace** for a word, and **Command-Backspace** for the line when your terminal forwards the modifier. If the terminal sends plain Backspace, use **Ctrl-W** and **Ctrl-U**. These bindings apply to Dev’s own text fields. Attached agents keep their own shortcuts.
 
-### Jump between agents
+**While attached**, press **Ctrl-K** to open the same full-screen picker as a fresh tab. The previous session is highlighted when available. **Ctrl-K**, **Enter** toggles between your two most recent sessions. **Ctrl-N** opens the same picker with **New session** highlighted. Press Enter to launch or Esc to return. A fresh tab starts on **New session**. Press Home to reach it from anywhere in the list, change hosts with ← →, or type to search. Esc from the unfiltered picker returns to your agent. **Ctrl-V** transfers a clipboard image to the selected machine and inserts its path for review. Use your terminal’s usual shortcut for text. Check the [tmux bindings](dev-shortcuts.conf) if you already use those keys.
 
-![Agent picker with warm counts and Add agent](docs/agents.png)
+<details>
+<summary><strong>Compact rows, zebra stripes, and side tabs</strong></summary>
 
-In a connected local tmux pane, **Ctrl-K** opens a searchable popup over your agent. Choose a session or type an agent name to launch another one. Esc returns to what you were doing. The popup and clipboard shortcuts use [two root key bindings](dev-shortcuts.conf). Review these before installing if you already bind Ctrl-K or Ctrl-V.
+Open **Actions → Appearance** to set row density, zebra stripes, side tabs and host stats. Dev saves these settings on the client. Set `DEV_REDUCE_MOTION=1` for a still background.
 
-<table>
-<tr><td width="29%"><img src="docs/tabs.png" alt="Optional vertical tabs with colored agent names and session states"></td><td>
+![Compact picker with alternating row backgrounds](docs/compact.png)
 
-**Prefer a visible list?** Press **Ctrl-K**, then **Ctrl-T**. A 29-column pane on the left shows the same sessions. Select a task to switch. Focus the sidebar and press **Ctrl-T** again to turn it off.
+Press **Ctrl-K**, then **Ctrl-T** for a persistent list beside your agent. The [optional sidebar](docs/tabs.png) uses a 29-column tmux pane and stays hidden in windows narrower than 94 columns.
 
-Tabs start off. The client remembers the preference and leaves windows narrower than 94 columns alone. A sidebar is a local tmux pane. It uses no terminal-specific tabs API.
-
-**Want a calmer screen?** Set `DEV_REDUCE_MOTION=1` before starting the picker.
-
-</td></tr>
-</table>
-
-## Work with multiple agents
-
-- **Inbox** surfaces approvals, questions, sign-in, setup and completed work detected by the host. The indicators are best-effort. Open the session to see the actual prompt.
-- **Parallel** pins one commit and creates a branch and worktree for each agent. You review the result and choose what to keep.
-- **Handoff** generates a small Git-aware summary. Add the next step and review exactly what the receiving CLI gets. The original stays open.
-- **Warm pools** start interactive CLIs ahead of time. If none is available, the launcher can start one directly. A CLI may still require trust, authentication or provider setup.
-
-[Walk through a parallel run, compare branches and hand off the result →](docs/workflows.md)
+</details>
 
 ## Development
 
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-# Linux, Git and tmux required for the isolated integration test
-cargo test --locked --test hub -- --ignored
+cargo test --release --locked
+cargo build --release --locked
+for test in tests/*.py; do python3 "$test" || exit 1; done
 ```
 
-The integration test uses stand-in agents, a unique tmux socket, a temporary home and a throwaway Git repository. See [architecture, tests and troubleshooting](docs/operations.md). Please read [security and data handling](SECURITY.md) before using the launcher with private repositories.
+On Linux with tmux and Git, run `cargo test --release --locked --test hub -- --ignored` for the isolated launch and handoff test. The optional `node tests/owner.cjs` test uses Playwright and Chromium with mocked requests.
+
+[Contributing](CONTRIBUTING.md) · [Architecture and troubleshooting](docs/operations.md) · [Reproduce the screenshots](docs/operations.md#reproduce-the-screenshots) · [Security and reporting](SECURITY.md)
+
+## License
+
+Dev is available under the [MIT License](LICENSE). Copyright © 2026 verne.

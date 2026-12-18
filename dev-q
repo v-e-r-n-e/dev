@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Optional Open Questions adapter for Dev. Only the owner's page answers."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import argparse
+import datetime as dt
+import http.client
+import time
+from urllib.parse import urlencode
+import subprocess as sp
+import sys
+
+sys.dont_write_bytecode = True
+home = Path.home()
+state = home / ".local/state/dev/question-owners"
+cfg = home / ".config/dev"
+ID = re.compile(r"[0-9a-z][0-9a-z-]{1,90}")
+PORT = 8899
+
+
+class Problem(RuntimeError):
+    pass
+
+
+def request(path, body=None, timeout=6):
+    client = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    try:
+        client.request("GET" if body is None else "POST", "/api/" + path,
+                       None if body is None else json.dumps(body).encode(),
+                       {"Content-Type": "application/json"})
+        response = client.getresponse()
+        if response.status // 100 != 2:
+            raise Problem(f"Queue returned {response.status}")
+        return json.loads(response.read(16 * 1024 * 1024))
+    finally:
+        client.close()
+
+
+def health(timeout=1):
+    try:
+        return request("health", timeout=timeout).get("ok")
+    except (OSError, ValueError, http.client.HTTPException, Problem):
+        return False
+
+
+def endpoint(qid):
+    if not ID.fullmatch(qid):
+        raise Problem("Invalid question ID")
+    return "questions/" + qid
+
+
+class Remote:
+    def get(self, qid):
+        return request(endpoint(qid))
+
+    def withdraw(self, qid, reason):
+        return request(endpoint(qid) + "/withdraw", {"reason": reason})
+
+    def ask(self, fields):
+        return request("questions", fields)
+
+
+def connect():
+    # Only an explicitly configured client may open a tunnel. Never publish
+    # the owner's web interface or forward the SSH agent.
+    server = cfg / "question-host"
+    if health():
+        return
+    if server.exists():
+        dest = server.read_text().strip()
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", dest):
+            raise RuntimeError("Invalid question host")
+        cache = home / ".cache/dev"
+        cache.mkdir(mode=0o700, exist_ok=True, parents=True)
+        port = PORT
+        with (cache / "question-connect.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if health():
+                return
+            sp.run(["ssh", "-T", "-S", str(cache / "questions-%C"),
+                    "-o", "ControlMaster=auto", "-o", "ControlPersist=1h",
+                    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-o", "ForwardAgent=no", "-o", "ConnectTimeout=5",
+                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                    "-o", "ExitOnForwardFailure=yes", "-L",
+                    f"127.0.0.1:{port}:127.0.0.1:{port}", dest, "true"],
+                   stdin=sp.DEVNULL, stdout=sp.DEVNULL, timeout=9)
+    if not health(timeout=2):
+        raise RuntimeError("Open Questions is unavailable")
+
+
+FMT = "#{pid}:#{pane_id}:#{pane_pid}:#{pane_dead}"
+def tm(*args):
+    return sp.check_output(["tmux", *args], timeout=4, stderr=sp.DEVNULL, text=True).strip()
+
+
+def current():
+    pane = os.environ.get("TMUX_PANE", "")
+    if not os.environ.get("TMUX") or not re.fullmatch(r"%\d+", pane):
+        return None
+    try:
+        info = tm("display-message", "-p", "-t", pane, FMT+"|#{@dev-agent}|#{pane_current_command}")
+        owner, profile, prog = info.split("|", 2)
+        identity = owner.split(":")[0]
+        for sock in ("dev", "dev-local"):
+            try:
+                if tm("-L", sock, "display-message", "-p", "#{pid}") == identity:
+                    label = re.sub("[^a-zA-Z0-9_-]", "", profile or prog)[:24] or "agent"
+                    return sock, owner, f"{label}/{sock}-{pane[1:]}"
+            except sp.CalledProcessError:
+                continue
+    except (OSError, ValueError, sp.SubprocessError):
+        pass
+    return None
+
+
+class Queue(Remote):
+    def ask(self, fields):
+        source = current()
+        if not source:
+            sock = os.environ.get("DEV_Q_SOCKET")
+            identity = os.environ.get("DEV_Q_OWNER", "")
+            if sock in ("dev", "dev-local") and re.fullmatch(r"\d+:%\d+:\d+:0", identity):
+                source = sock, identity, os.environ.get("Q_FROM", "dev/agent")
+        if source:
+            sock, owner, sender = source
+            fields["from"] = fields.get("from") or sender
+            folder = state / sock
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        record = super().ask(fields)
+        if source:
+            # Save only a pane identity and question id, before --wait starts.
+            qid = record["id"]
+            if not ID.fullmatch(qid):
+                raise RuntimeError("Unexpected question id")
+            with (folder / (qid + ".json")).open("x") as f:
+                json.dump({"owner": owner}, f)
+        return record
+
+
+def sweep(sock):
+    if sock not in ("dev-local", "dev"):
+        raise RuntimeError("Unexpected Dev server")
+    folder = state / sock
+    files = list(folder.glob("*.json"))
+    if not files:
+        return
+    # A transport failure is never treated as proof that an agent ended.
+    try:
+        live = set(tm("-L", sock, "list-panes", "-a", "-F", FMT).splitlines())
+    except sp.CalledProcessError:
+        # With exit-empty off, tmux may report "no current target" after
+        # the final close. Require a successful empty session listing.
+        if tm("-L", sock, "list-sessions", "-F", "#{session_id}"):
+            raise
+        live = set()
+    connect()
+    queue = Remote()
+    for file in files:
+        qid = file.stem
+        if not ID.fullmatch(qid):
+            continue
+        try:
+            owner = json.loads(file.read_text())["owner"]
+            if not re.fullmatch(r"\d+:%\d+:\d+:0", owner):
+                continue
+            record = queue.get(qid)
+            if not record:
+                continue
+            if record["status"] == "open":
+                if owner in live:
+                    continue
+                queue.withdraw(qid, "Dev agent session ended")
+            file.unlink(missing_ok=True)
+        except (Problem, ValueError, KeyError, FileNotFoundError):
+            continue
+
+
+def main(args):
+    if len(args) == 2 and args[0] == "--sweep":
+        sweep(args[1])
+        return 0
+    parser = argparse.ArgumentParser(description="Ask the owner a short question. Only the private page can answer.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for cmd in ("open", "status", "get", "ask", "list", "answers", "wait", "withdraw"):
+        p = commands.add_parser(cmd)
+        if cmd in ("get", "wait", "withdraw"):
+            p.add_argument("id")
+        if cmd in ("ask", "list", "answers"):
+            p.add_argument("--from", dest="sender")
+            p.add_argument("--topic", required=cmd == "ask")
+        if cmd == "ask":
+            p.add_argument("--option", action="append", default=[])
+            p.add_argument("--recommend", default="")
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--context", default="")
+            group.add_argument("--context-file")
+            p.add_argument("--blocking", action="store_true")
+            p.add_argument("--wait", type=int, nargs="?", const=600)
+            p.add_argument("question", nargs="+", help="One short decision. Put background in --context.")
+        if cmd == "withdraw":
+            p.add_argument("--reason", default="")
+        if cmd == "wait":
+            p.add_argument("seconds", type=int, nargs="?", default=600)
+        if cmd == "list":
+            group = p.add_mutually_exclusive_group()
+            for kind in ("open", "answered", "withdrawn", "all"):
+                group.add_argument("--"+kind, dest="status", action="store_const", const=kind)
+            p.add_argument("--json", action="store_true")
+        if cmd == "answers":
+            p.add_argument("--since", required=True)
+    opts = parser.parse_args(args)
+    cmd = opts.command
+    connect()
+    queue = Queue()
+    if cmd == "open":
+        print(f"http://127.0.0.1:{PORT}/")
+    elif cmd == "status":
+        print(json.dumps(request("health")))
+    elif cmd == "get":
+        print(json.dumps(queue.get(opts.id)))
+    elif cmd == "withdraw":
+        print(json.dumps(queue.withdraw(opts.id, opts.reason)))
+    elif cmd in ("list", "answers"):
+        status = "answered" if cmd == "answers" else opts.status or "open"
+        params = {"status": status, "limit": 500}
+        if opts.sender:
+            params["from"] = opts.sender
+        if opts.topic:
+            params["topic"] = opts.topic
+        rows = request("questions?" + urlencode(params))["questions"]
+        if cmd == "answers":
+            m = re.fullmatch(r"([0-9]+)([smhd])", opts.since)
+            if m:
+                since = time.time() - int(m[1]) * dict(s=1, m=60, h=3600, d=86400)[m[2]]
+            else:
+                since = dt.datetime.fromisoformat(opts.since.replace("Z", "+00:00")).timestamp()
+            for q in rows:
+                if dt.datetime.fromisoformat(q["answered"].replace("Z", "+00:00")).timestamp() >= since:
+                    print(json.dumps(q))
+        elif opts.json:
+            print(json.dumps(rows))
+        else:
+            for q in rows:
+                print(q["id"], q["status"], q["from"], " ".join(q["question"].split())[:96])
+    else:
+        if cmd == "ask":
+            context = opts.context
+            if opts.context_file:
+                context = sys.stdin.read() if opts.context_file == "-" else Path(opts.context_file).read_text()
+            question = " ".join(opts.question)
+            if len(question) > 160:
+                raise Problem("Keep the decision under 161 characters. Put background in --context.")
+            record = queue.ask({"from": opts.sender or os.getenv("Q_FROM") or (current() or [None,None,""])[2],
+                                "topic":opts.topic, "options":opts.option, "question":question,
+                                "context":context, "recommend":opts.recommend, "blocking":opts.blocking})
+            qid, seconds = record["id"], opts.wait
+            print(qid, flush=True)
+            if seconds is None:
+                return 0
+        else:
+            qid, seconds = opts.id, opts.seconds
+        end = time.monotonic() + seconds
+        while True:
+            row = queue.get(qid)
+            if row["status"] in ("answered", "withdrawn"):
+                print(json.dumps(row))
+                return 0 if row["status"] == "answered" else 3
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return 2
+            time.sleep(min(2, remaining))
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (RuntimeError, OSError, ValueError, KeyError, http.client.HTTPException, sp.SubprocessError) as exc:
+        sys.exit(f"q: {exc}")

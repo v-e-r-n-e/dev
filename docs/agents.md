@@ -1,12 +1,12 @@
 # Agent profiles and warm pools
 
-[Home](../README.md) · [Workflows](workflows.md) · [Operations](operations.md)
+[Home](../README.md) · [Agent messages](messages.md) · [Workflows](workflows.md) · [Operations](operations.md)
 
 ![Choose an agent and see available warm terminals](agents.png)
 
 ## From installed CLI to first session
 
-1. Install the CLI on the **host**. Make sure the host account can run it from a noninteractive SSH command. Use an absolute executable path if a shell version manager normally adds it to your path.
+1. Install the CLI on the machine where the agent runs. Local mode uses the current PATH and stores its profiles in `~/.config/dev/local/agents.toml`. For SSH, install the CLI on the **host**. Make sure the host account can run it from a noninteractive SSH command. Use an absolute executable path if a shell version manager normally adds it to your path.
 2. Authenticate with the CLI's normal flow. Use the host account that will run the agents. Keys and login state stay outside dev.
 3. In the picker, open **Actions → Choose agent → Add agent**. Enter a name and a trusted executable with any literal flags. Choose the number of unused terminals. Select interactive-only unless the CLI accepts a task after `--`.
 4. Review the command, confirm, and launch it. The picker remembers your last successful choice.
@@ -36,7 +36,7 @@ images = false
 | `warm` | Unused interactive sessions to maintain, 0–4 per agent, 20 total across up to 24 profiles |
 | `ready` | Case-insensitive substrings checked on the visible start screen. Any match counts. Without markers, nonempty output after two seconds counts. |
 | `prompt` | Arguments inserted before one literal task argument. Omit to disable parallel launches and handoffs. An empty array enables positional task input. |
-| `images` | Allow the paste bridge to insert an uploaded image path. The CLI decides how to interpret it. |
+| `images` | Allow the paste bridge to insert a PNG path. Enabled unless explicitly false. The CLI decides how to interpret it. |
 
 See [the supplied file](../agents.toml) for Codex, Claude Code, Antigravity, OpenCode, Pi and Shell. Installing dev does not install or subscribe to any of those products. If a CLI changes its flags or startup text, check its local help, update the adapter and verify a fresh session. Custom commands can run with your account's permissions. Keep API keys out of TOML and argv.
 

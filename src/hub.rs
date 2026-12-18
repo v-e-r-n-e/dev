@@ -14,10 +14,10 @@ pub(crate) struct Agent {
     warm: usize,
     pub prompt: Option<Vec<String>>,
     ready: Vec<String>,
-    images: bool,
+    images: Option<bool>,
 }
 impl Agent {
-    fn installed(&self) -> bool {
+    pub(crate) fn installed(&self) -> bool {
         let exe = expand(&self.command[0]);
         env::split_paths(&env::var_os("PATH").unwrap_or_default())
             .chain([home().join(".local/bin"), home().join(".cargo/bin")])
@@ -49,7 +49,7 @@ fn contents() -> Result<String> {
     }
 }
 impl Catalog {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         let c: Self = toml::from_str(raw)
             .map_err(|_| anyhow::anyhow!("Check ~/.config/dev/agents.toml syntax"))?;
         ensure!(
@@ -131,7 +131,13 @@ pub fn tm() -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args([
         "-L",
-        &env::var("DEV_SOCKET").unwrap_or_else(|_| "dev".into()),
+        &env::var("DEV_SOCKET").unwrap_or_else(|_| {
+            if native::active() {
+                "dev-local".into()
+            } else {
+                "dev".into()
+            }
+        }),
     ]);
     cmd
 }
@@ -179,6 +185,24 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+fn slot_name(agent: &str, i: usize) -> String {
+    if i == 1 && agent == "codex" {
+        "dev-ready".into()
+    } else {
+        format!("dev-ready-{agent}-{i}")
+    }
+}
+fn spare_marker(marker: &str, session: &str, agent: &str) -> bool {
+    if agent.is_empty() {
+        return false;
+    }
+    match marker {
+        "1" => true,
+        // Older Dev panes carry @dev-agent but no marker. Only accept exact pool slots.
+        "" if session.starts_with("dev-ready") => (1..=24).any(|i| slot_name(agent, i) == session),
+        _ => false,
+    }
+}
 fn windows(c: &Catalog) -> Result<Vec<Tab>> {
     let fields = [
         "session_id",
@@ -202,6 +226,8 @@ fn windows(c: &Catalog) -> Result<Vec<Tab>> {
         "@dev-base",
         "pane_start_path",
         "pane_current_path",
+        "@dev-spare",
+        "?#{==:#{@dev-mail-pid},#{pane_pid}},#{@dev-unread},0",
         "pane_title",
     ];
     let fmt = fields.map(|f| format!("#{{{f}}}")).join("\t");
@@ -233,7 +259,7 @@ fn windows(c: &Catalog) -> Result<Vec<Tab>> {
         };
         let a = c.agents.get(key);
         let mut cwd = short(v[20]);
-        let title = clean(v[21]);
+        let title = clean(v[23]);
         let mut parts = title.split(" | ");
         let first = parts.next().unwrap_or("");
         let pending = key != "shell" && approval(first);
@@ -284,10 +310,13 @@ fn windows(c: &Catalog) -> Result<Vec<Tab>> {
             target,
             port,
             name: format!("{}:{}", v[3], v[4]),
+            is_spare: spare_marker(v[21], v[3], v[10])
+                && (!v[21].is_empty() || v[14..=18].iter().all(|field| field.is_empty())),
             attached: v[5] != "0",
             active: v[6] == "1",
             activity: v[7].parse().unwrap_or(0),
             pane: v[8].into(),
+            unread: v[22].parse().unwrap_or_default(),
             app: v[9].into(),
             agent: key.into(),
             pid: v[11].parse().unwrap_or(0),
@@ -296,6 +325,7 @@ fn windows(c: &Catalog) -> Result<Vec<Tab>> {
             previous: v[14].into(),
             last: v[15].into(),
             base: v[18].into(),
+            start_dir: v[19].into(),
             tree: if v[18].is_empty() {
                 String::new()
             } else {
@@ -437,7 +467,15 @@ fn promote(tab: &mut Tab) -> Result<()> {
             .unwrap()
             .trim_start_matches('$')
     );
+    set(tab, "@dev-spare", "0")?;
+    tab.is_spare = false;
     rename(tab, &name)
+}
+
+fn same_workspace(start: &str, expected: &Path) -> bool {
+    Path::new(start)
+        .canonicalize()
+        .is_ok_and(|path| path.is_dir() && expected.canonicalize().is_ok_and(|dir| path == dir))
 }
 fn assess(tabs: &mut [Tab], c: &Catalog, maintain: bool) -> Result<()> {
     let mut counts = HashMap::<String, usize>::new();
@@ -484,7 +522,14 @@ fn assess(tabs: &mut [Tab], c: &Catalog, maintain: bool) -> Result<()> {
         }
     }
     for tab in tabs {
-        if tab.spare() && (tab.ever || tab.attached || counts[tab.session()] > 1) {
+        // Preserve an old spare as a regular session on workspace change.
+        // Never hand out a warm terminal rooted in the previous project.
+        if tab.spare()
+            && (tab.ever
+                || tab.attached
+                || counts[tab.session()] > 1
+                || !same_workspace(&tab.start_dir, &workspace()))
+        {
             promote(tab)?
         }
         let screen = if tab.agent == "shell" && !tab.spare() {
@@ -519,7 +564,12 @@ fn assess(tabs: &mut [Tab], c: &Catalog, maintain: bool) -> Result<()> {
                     .join("-")
                     .to_lowercase();
                 let name = format!(
-                    "{}-{}",
+                    "{}{}-{}",
+                    if slug == "dev-ready" || slug.starts_with("dev-ready-") {
+                        "task-"
+                    } else {
+                        ""
+                    },
                     slug,
                     tab.target
                         .split(':')
@@ -549,11 +599,13 @@ pub(crate) fn launch(
         cwd.is_dir(),
         "Workspace missing. Check ~/.config/dev/workspace"
     );
-    let port = (12000u16..32000)
-        .find(|p| {
-            !tabs.iter().any(|t| t.port == *p) && TcpListener::bind(("127.0.0.1", *p)).is_ok()
-        })
-        .context("No preview port")?;
+    let port = (if native::active() {
+        32000u16..49000
+    } else {
+        12000u16..32000
+    })
+    .find(|p| !tabs.iter().any(|t| t.port == *p) && TcpListener::bind(("127.0.0.1", *p)).is_ok())
+    .context("No preview port")?;
     let name = slot
         .map(str::to_owned)
         .unwrap_or_else(|| format!("session-{}-{port}", now()));
@@ -564,8 +616,16 @@ pub(crate) fn launch(
         args.push(prompt.into());
     }
     // A single properly quoted shell command avoids tmux's argv separator parsing.
+    let questions = if home().join(".local/libexec/dev-q").is_file() {
+        let socket = if native::active() { "dev-local" } else { "dev" };
+        format!(
+            r#"export DEV_Q_SOCKET={socket} DEV_Q_OWNER="$(tmux display-message -pt "$TMUX_PANE" '#{{pid}}:#{{pane_id}}:#{{pane_pid}}:#{{pane_dead}}')" Q_FROM="{key}/{socket}-$PORT" DEV_QUESTIONS="$HOME/.local/bin/q"; "#
+        )
+    } else {
+        String::new()
+    };
     let shell = format!(
-        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; exec {}",
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; {questions}exec {}",
         shlex::try_join(args.iter().map(String::as_str))?
     );
     let target = format!("={name}:");
@@ -589,7 +649,13 @@ pub(crate) fn launch(
         "-e",
         &format!("PORT={port}"),
         "-e",
-        "DEV_CLIENT=SSH",
+        if native::active() {
+            "DEV_CLIENT=Local"
+        } else {
+            "DEV_CLIENT=SSH"
+        },
+        "-e",
+        &format!("DEV_BIN={}", env::current_exe()?.display()),
         "-n",
         key,
         &shell,
@@ -600,6 +666,20 @@ pub(crate) fn launch(
         &target,
         "@dev-agent",
         key,
+        ";",
+        "set-option",
+        "-pF",
+        "-t",
+        &target,
+        "@dev-launch-pid",
+        "#{pane_pid}",
+        ";",
+        "set-option",
+        "-p",
+        "-t",
+        &target,
+        "@dev-spare",
+        if slot.is_some() { "1" } else { "0" },
     ]);
     if !base.is_empty() {
         cmd.args([";", "set-option", "-p", "-t", &target, "@dev-base", base]);
@@ -621,6 +701,7 @@ pub(crate) fn launch(
         target: id,
         port,
         name: format!("{name}:0"),
+        is_spare: slot.is_some(),
         agent: key.into(),
         state: "Warming".into(),
         ..Tab::default()
@@ -629,6 +710,9 @@ pub(crate) fn launch(
     Ok(tab)
 }
 fn budget(tabs: &[Tab], limits: &Limits) -> u64 {
+    #[cfg(target_os = "macos")]
+    let free = native::available_memory();
+    #[cfg(not(target_os = "macos"))]
     let free = fs::read_to_string("/proc/meminfo")
         .unwrap_or_default()
         .lines()
@@ -679,6 +763,9 @@ fn budget(tabs: &[Tab], limits: &Limits) -> u64 {
         .min(free.saturating_sub(limits.reserve_mib.unwrap_or(4096)))
 }
 fn fill(tabs: &mut Vec<Tab>, c: &Catalog) {
+    if !c.agents.values().any(|a| a.warm > 0) {
+        return;
+    }
     let mut room = budget(tabs, &c.pool);
     for (key, a) in &c.agents {
         if room < 384 || a.warm == 0 || !a.installed() {
@@ -708,13 +795,7 @@ fn fill(tabs: &mut Vec<Tab>, c: &Catalog) {
             continue;
         }
         let slot = (1..=24)
-            .map(|i| {
-                if i == 1 && key == "codex" {
-                    "dev-ready".to_owned()
-                } else {
-                    format!("dev-ready-{key}-{i}")
-                }
-            })
+            .map(|i| slot_name(key, i))
             .find(|s| !tabs.iter().any(|t| t.session() == s.as_str()));
         if let Some(slot) = slot {
             let _ = private(&stamp, b"");
@@ -762,13 +843,17 @@ fn snapshot(tabs: &[Tab], c: &Catalog) -> Snapshot {
             .unwrap_or(99)
     });
     Snapshot {
+        monitor: true,
         stamp: SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64,
         tabs: tabs.iter().filter(|t| !t.spare()).cloned().collect(),
         agents,
-        spare: tabs.iter().find(|t| t.session() == "dev-ready").cloned(),
+        spare: tabs
+            .iter()
+            .find(|t| t.spare() && t.session() == "dev-ready")
+            .cloned(),
         workspace: short(&workspace().to_string_lossy()),
     }
 }
@@ -785,7 +870,7 @@ fn open(tabs: &mut Vec<Tab>, c: &Catalog, key: &str) -> Result<Value> {
     } else {
         launch(tabs, key, a, &workspace(), None, None, "")?
     };
-    if env::var_os("DEV_SOCKET").is_none() {
+    if !native::active() && env::var_os("DEV_SOCKET").is_none() {
         // Queue a refill without waiting for the next CLI to initialise.
         let _ = Command::new("systemctl")
             .args(["--user", "start", "--no-block", "dev-ready.service"])
@@ -802,8 +887,14 @@ fn paste_target(tabs: &[Tab], c: &Catalog, port: u16) -> Result<String> {
                 && t.attached
                 && t.active
                 && !t.spare()
-                && c.agents.get(&t.agent).is_some_and(|a| a.images)
-                && !matches!(t.app.as_str(), "bash" | "sh" | "fish" | "zsh")
+                && c.agents
+                    .get(&t.agent)
+                    .is_some_and(|a| a.images.unwrap_or(true))
+                && ((t.agent == "shell")
+                    == matches!(
+                        t.app.as_str(),
+                        "bash" | "sh" | "fish" | "zsh" | "dash" | "nu" | "ksh" | "tcsh"
+                    ))
         })
         .collect::<Vec<_>>();
     ensure!(panes.len() == 1, "Select one attached image-capable agent");
@@ -816,8 +907,14 @@ fn paste(c: &Catalog, port: u16, bytes: &[u8]) -> Result<()> {
             && bytes.ends_with(b"IEND\xaeB\x60\x82"),
         "Invalid PNG"
     );
-    let pane = paste_target(&windows(c)?, c, port)?;
-    let dir = home().join(".cache/dev-paste");
+    let tabs = windows(c)?;
+    let pane = paste_target(&tabs, c, port)?;
+    let shell = tabs.iter().any(|t| t.pane == pane && t.agent == "shell");
+    let dir = home().join(if native::active() {
+        ".cache/dev-paste-local"
+    } else {
+        ".cache/dev-paste"
+    });
     mkdir(&dir)?;
     ensure!(dir.canonicalize()? == dir, "Unsafe image directory");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -830,7 +927,13 @@ fn paste(c: &Catalog, port: u16, bytes: &[u8]) -> Result<()> {
     let path = dir.join(format!("{id}.png"));
     private(&path, bytes)?;
     let result = (|| -> Result<()> {
-        t(&["set-buffer", "-b", &id, &path.to_string_lossy()])?;
+        let path_str = path.to_string_lossy();
+        let payload = if shell {
+            shlex::try_quote(&path_str)?.into_owned()
+        } else {
+            path_str.into_owned()
+        };
+        t(&["set-buffer", "-b", &id, &payload])?;
         ensure!(
             paste_target(&windows(c)?, c, port)? == pane
                 && t(&["display-message", "-p", "-t", &pane, "#{pane_in_mode}"])? == "0",
@@ -845,8 +948,33 @@ fn paste(c: &Catalog, port: u16, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+fn sweep_questions() {
+    if env::var_os("DEV_SOCKET").is_some() {
+        return;
+    }
+    let socket = if native::active() { "dev-local" } else { "dev" };
+    let folder = home().join(".local/state/dev/question-owners").join(socket);
+    if fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+        && let Ok(mut child) = Command::new(home().join(".local/libexec/dev-q"))
+            .args(["--sweep", socket])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+    {
+        // The local maintenance process stays alive across many sweeps.
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 fn expire() {
-    let dir = home().join(".cache/dev-paste");
+    let dir = home().join(if native::active() {
+        ".cache/dev-paste-local"
+    } else {
+        ".cache/dev-paste"
+    });
     if dir.canonicalize().ok() != Some(dir.clone()) {
         return;
     }
@@ -875,26 +1003,19 @@ fn expire() {
 fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
     let action = args.first().map(String::as_str).unwrap_or("");
     let c = Catalog::parse(&contents()?)?;
-    let lockfile = state().join("picker.lock");
-    if action != "title" {
-        mkdir(&state())?;
-    }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(action != "title")
-        .create(action != "title")
-        .truncate(false)
-        .mode(0o600)
-        .open(lockfile)?;
-    lock.lock()?;
+    let lock = picker_lock(action != "title")?;
     if action != "title" && t(&["show-options", "-g"]).is_err() {
-        ensure!(env::var_os("DEV_SOCKET").is_none(), "No test server");
-        checked(Command::new("systemctl").args(["--user", "start", "dev.service"]))?;
-        for _ in 0..60 {
-            if t(&["show-options", "-g"]).is_ok() {
-                break;
+        if native::active() {
+            native::start()?;
+        } else {
+            ensure!(env::var_os("DEV_SOCKET").is_none(), "No test server");
+            checked(Command::new("systemctl").args(["--user", "start", "dev.service"]))?;
+            for _ in 0..60 {
+                if t(&["show-options", "-g"]).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            thread::sleep(Duration::from_millis(50));
         }
     }
     let mut tabs = windows(&c)?;
@@ -907,11 +1028,15 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
         let task = slug(args.get(1).context("Missing title")?);
         ensure!(!task.is_empty(), "Empty title");
         set(tab, "@dev-task", &task)?;
+        set(tab, "@dev-last", &task)?;
         set(
             tab,
             "@dev-source",
             &slug(tab.title.split(" | ").next().unwrap_or("")),
         )?;
+        if tab.unread > 0 {
+            eprintln!("Dev agent mail waiting. Run dev agents inbox to read it.");
+        }
         return Ok(Value::Null);
     }
     if matches!(action, "ensure" | "picker" | "list" | "rpc") {
@@ -919,6 +1044,7 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
         if action == "ensure" {
             fill(&mut tabs, &c);
             expire();
+            sweep_questions();
             return Ok(Value::Null);
         }
         if let Some(r) = request {
@@ -950,7 +1076,15 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
         ensure!(tab.is_some() || action == "close-picker", "Session changed");
         if let Some(tab) = tab {
             ensure!(!tab.spare(), "Protected spare");
+            // tmux may reuse both the target and port after a server restart.
+            let same_session = match &args[offset + 2..] {
+                [] => true, // Older clients only send target and port.
+                [pane, created] => *pane == tab.pane && created.parse().ok() == Some(tab.created),
+                _ => false,
+            };
+            ensure!(same_session, "Session changed. Refresh before closing.");
             t(&["unlink-window", "-k", "-t", target])?;
+            sweep_questions();
         }
         if action == "close-picker" {
             let mut tabs = windows(&c)?;
@@ -962,7 +1096,10 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
     let tab = tab.context("Session is no longer open. Refresh the picker.")?;
     if action == "claim" {
         ensure!(
-            tab.spare() && !tab.ever && !tab.attached,
+            tab.spare()
+                && !tab.ever
+                && !tab.attached
+                && same_workspace(&tab.start_dir, &workspace()),
             "Session already claimed"
         );
         promote(tab)?;
@@ -973,53 +1110,40 @@ fn handle(args: &[String], request: Option<&Value>) -> Result<Value> {
     Err(tm().args(["attach-session", "-t", target]).exec().into())
 }
 
-fn counters() -> [u64; 4] {
-    let stats = fs::read_to_string("/proc/stat").unwrap_or_default();
-    let v = stats
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .filter_map(|s| s.parse::<u64>().ok())
-        .collect::<Vec<_>>();
-    let net = |key: &str| {
-        fs::read_to_string(format!("/sys/class/net/tailscale0/statistics/{key}_bytes"))
-            .ok()
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(u64::MAX)
-    };
-    [
-        v.iter().sum(),
-        v.iter().skip(3).take(2).sum(),
-        net("rx"),
-        net("tx"),
-    ]
+pub(crate) fn picker_lock(create: bool) -> Result<fs::File> {
+    if create {
+        mkdir(&state())?;
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .open(state().join("picker.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
+
 pub fn main(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
+    if native::active() && action == "maintain" {
+        return native::maintain();
+    }
     if action == "dashboard" {
         let picker = ["picker".into()];
         println!("{}", handle(&picker, None)?);
-        let mut prev = counters();
-        let mut at = Instant::now();
+        if native::active() {
+            native::start_worker()?;
+        }
+        let sampler = monitor::Sampler::start(true);
         for req in io::stdin().lock().lines() {
             match req?.as_str() {
                 "refresh" => println!("{}", handle(&picker, None)?),
+                "?2" => println!("{}", serde_json::to_string(&sampler.get())?),
                 "?" => {
-                    let vals = counters();
-                    let elapsed = at.elapsed().as_secs_f64().max(0.001);
-                    let total = vals[0].saturating_sub(prev[0]).max(1);
-                    let cpu = 100 - (100 * vals[1].saturating_sub(prev[1]) / total).min(100);
-                    let rate = |i: usize| {
-                        (vals[i] != u64::MAX && prev[i] != u64::MAX).then(|| {
-                            (vals[i].saturating_sub(prev[i]) as f64 / elapsed).round() as u64
-                        })
-                    };
-                    println!("{}", json!([cpu, rate(2), rate(3)]));
-                    at = Instant::now();
-                    prev = vals;
+                    let m = sampler.get();
+                    println!("{}", json!([m.cpu, m.down, m.up]));
                 }
                 _ => break,
             }
@@ -1043,6 +1167,9 @@ pub fn main(args: &[String]) -> Result<()> {
     } else {
         handle(args, None)?
     };
+    if native::active() && action == "rpc" && out.get("error").is_none() {
+        native::start_worker()?;
+    }
     if !out.is_null() {
         println!("{out}");
     }
@@ -1053,11 +1180,34 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn marker_overrides_names_and_legacy_slots_are_agent_specific() {
+        assert!(spare_marker("1", "renamed", "pi"));
+        assert!(spare_marker("", "dev-ready", "codex"));
+        assert!(spare_marker("", "dev-ready-pi-1", "pi"));
+        assert!(!spare_marker("0", "dev-ready-pi-1", "pi"));
+        assert!(!spare_marker("", "dev-ready-pi-1", "codex"));
+        assert!(!spare_marker("", "dev-ready-pi-1", ""));
+        assert!(!spare_marker("", "dev-ready-pi-25", "pi"));
+        assert!(!spare_marker("", "dev-ready-fix-1", "pi"));
+    }
+    #[test]
+    fn workspace_requires_a_known_matching_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        assert!(same_workspace(path, &link));
+        assert!(!same_workspace("", dir.path()));
+        assert!(!same_workspace(path, dir.path().parent().unwrap()));
+        assert!(!same_workspace("missing", &dir.path().join("missing")));
+    }
+    #[test]
     fn trust_beats_generic_readiness() {
         let c = Catalog::parse(include_str!("../agents.toml")).unwrap();
         let tab = Tab {
             agent: "pi".into(),
             name: "dev-ready-pi-1:0".into(),
+            is_spare: true,
             ..Tab::default()
         };
         assert_eq!(
@@ -1096,6 +1246,40 @@ mod tests {
         }
     }
     #[test]
+    fn paste_profiles_and_opt_out() {
+        let mut c = Catalog::parse(include_str!("../agents.toml")).unwrap();
+        let mut t = Tab {
+            active: true,
+            attached: true,
+            port: 12000,
+            pane: "%1".into(),
+            ..Tab::default()
+        };
+        for key in c.agents.keys() {
+            t.agent = key.clone();
+            t.app = if key == "shell" {
+                "zsh".into()
+            } else {
+                key.clone()
+            };
+            assert!(
+                paste_target(std::slice::from_ref(&t), &c, 12000).is_ok(),
+                "{key}"
+            );
+        }
+        let mut custom = c.agents["pi"].clone();
+        custom.images = None;
+        c.agents.insert("custom".into(), custom);
+        t.agent = "custom".into();
+        t.app = "custom".into();
+        assert!(paste_target(std::slice::from_ref(&t), &c, 12000).is_ok());
+        c.agents.get_mut("custom").unwrap().images = Some(false);
+        assert!(paste_target(std::slice::from_ref(&t), &c, 12000).is_err());
+        t.agent = "shell".into();
+        t.app = "ssh".into();
+        assert!(paste_target(std::slice::from_ref(&t), &c, 12000).is_err());
+    }
+    #[test]
     fn paste_requires_a_unique_visible_agent() {
         let c = Catalog::parse(include_str!("../agents.toml")).unwrap();
         let mut t = Tab {
@@ -1110,6 +1294,7 @@ mod tests {
         assert!(paste_target(&[t.clone()], &c, 12000).is_ok());
         assert!(paste_target(&[t.clone(), t.clone()], &c, 12000).is_err());
         t.name = "dev-ready-codex-2:0".into();
+        t.is_spare = true;
         assert!(paste_target(&[t], &c, 12000).is_err());
     }
 }
